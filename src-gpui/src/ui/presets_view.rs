@@ -449,7 +449,11 @@ fn render_summary_stat_cards(
                 .border_1()
                 .border_color(rgb(palette::BORDER))
                 .cursor_pointer()
-                .hover(|st| st.bg(rgb(palette::BG_HOVER)))
+                .hover(|st| {
+                    st.bg(rgb(palette::BG_HOVER))
+                        .border_color(rgb(palette::TEXT_MUTED))
+                })
+                .active(|st| st.bg(rgb(palette::BG_PANEL)))
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.switch_to_tab(NavTab::Peq, window, cx);
                 }))
@@ -463,8 +467,9 @@ fn render_summary_stat_cards(
                         .text_color(rgb(palette::TEXT_SECONDARY))
                         .child(s.stat_active_eq),
                 )
-                .child(
-                    div()
+                .child({
+                    let eq_val = div()
+                        .relative()
                         .truncate()
                         .text_size(px(20.0))
                         .font_weight(FontWeight::BOLD)
@@ -473,8 +478,19 @@ fn render_summary_stat_cards(
                         } else {
                             rgb(palette::TEXT_MUTED)
                         })
-                        .child(active_eq_title),
-                )
+                        .child(active_eq_title);
+                    if view.stat_active_eq_gen == 0 {
+                        eq_val.into_any_element()
+                    } else {
+                        eq_val
+                            .with_animation(
+                                ("stat-active-eq-swap", view.stat_active_eq_gen),
+                                motion::enter_animation(motion::DURATION_MICRO),
+                                |el, t| el.opacity(t).top(px(motion::stat_value_slide_px(t))),
+                            )
+                            .into_any_element()
+                    }
+                })
                 .child(
                     div()
                         .truncate()
@@ -510,6 +526,7 @@ fn render_summary_stat_cards(
                 )
                 .child({
                     let readout = div()
+                        .whitespace_nowrap()
                         .text_size(px(22.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if connected {
@@ -557,7 +574,11 @@ fn render_summary_stat_cards(
                 .border_1()
                 .border_color(rgb(palette::BORDER))
                 .cursor_pointer()
-                .hover(|st| st.bg(rgb(palette::BG_HOVER)))
+                .hover(|st| {
+                    st.bg(rgb(palette::BG_HOVER))
+                        .border_color(rgb(palette::TEXT_MUTED))
+                })
+                .active(|st| st.bg(rgb(palette::BG_PANEL)))
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.switch_to_tab(NavTab::GameMode, window, cx);
                 }))
@@ -571,8 +592,9 @@ fn render_summary_stat_cards(
                         .text_color(rgb(palette::TEXT_SECONDARY))
                         .child(s.stat_auto_game_rules),
                 )
-                .child(
-                    div()
+                .child({
+                    let rules_row = div()
+                        .relative()
                         .flex()
                         .items_baseline()
                         .gap(px(6.0))
@@ -588,8 +610,19 @@ fn render_summary_stat_cards(
                                 .text_size(px(12.5))
                                 .text_color(rgb(palette::TEXT_MUTED))
                                 .child(format!("/ {total_rules}")),
-                        ),
-                )
+                        );
+                    if view.stat_game_rules_gen == 0 {
+                        rules_row.into_any_element()
+                    } else {
+                        rules_row
+                            .with_animation(
+                                ("stat-game-rules-swap", view.stat_game_rules_gen),
+                                motion::enter_animation(motion::DURATION_MICRO),
+                                |el, t| el.opacity(t).top(px(motion::stat_value_slide_px(t))),
+                            )
+                            .into_any_element()
+                    }
+                })
                 .child(
                     div()
                         .truncate()
@@ -651,7 +684,10 @@ fn render_hardware_modes_section(
                             s.bg(rgb(palette::BG_HOVER))
                                 .border_color(rgb(palette::TEXT_MUTED))
                         })
-                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                        .active(|s| {
+                            s.bg(rgb(palette::BG_PANEL))
+                                .border_color(rgba(palette::ACCENT_BORDER))
+                        })
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.apply_preset(preset_idx, window, cx);
                         }))
@@ -847,7 +883,8 @@ fn render_hardware_modes_section(
 
 fn render_applied_check_badge(anim_id: (&'static str, u64)) -> impl IntoElement {
     div()
-        .px(px(5.0))
+        .relative()
+        .px(px(5.5))
         .py(px(1.5))
         .rounded(px(4.0))
         .bg(rgba(0x2dd48f22))
@@ -860,7 +897,7 @@ fn render_applied_check_badge(anim_id: (&'static str, u64)) -> impl IntoElement 
         .with_animation(
             anim_id,
             motion::enter_animation(motion::DURATION_MICRO),
-            |badge, t| badge.opacity(t),
+            |badge, t| badge.opacity(t).top(px(2.0 * (1.0 - t))),
         )
 }
 
@@ -922,6 +959,49 @@ fn render_star_button(
     }
 }
 
+fn wrap_fav_tile_transition(tile: AnyElement, fav_key: &str, view: &MoondropAppView) -> AnyElement {
+    let is_removing = view.fav_removing_key.as_deref() == Some(fav_key);
+    let is_just_added = view.fav_star_anim_gen > 0
+        && view.last_fav_was_added
+        && view.last_toggled_fav_key.as_deref() == Some(fav_key);
+
+    if is_removing {
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .child(tile)
+            .with_animation(
+                SharedString::from(format!("fav-tile-exit-{fav_key}-{}", view.fav_remove_gen)),
+                motion::enter_animation(motion::DURATION_TOAST_EXIT),
+                |el, t| {
+                    el.opacity((1.0 - t).clamp(0.0, 1.0))
+                        .top(px(motion::SLIDE_STAT_PX * t))
+                },
+            )
+            .into_any_element()
+    } else if is_just_added {
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .child(tile)
+            .with_animation(
+                SharedString::from(format!(
+                    "fav-tile-enter-{fav_key}-{}",
+                    view.fav_star_anim_gen
+                )),
+                motion::enter_animation(motion::DURATION_PANEL),
+                |el, t| el.opacity(t).top(px(motion::SLIDE_PANEL_PX * (1.0 - t))),
+            )
+            .into_any_element()
+    } else {
+        tile
+    }
+}
+
 fn render_favorites_section(
     view: &MoondropAppView,
     connected: bool,
@@ -939,85 +1019,97 @@ fn render_favorites_section(
             if let Some(hw_idx) = parse_hardware_favorite_key(fav_key) {
                 let meta = PRESETS.iter().find(|p| p.index == hw_idx)?;
                 let is_active = connected && active_eq_index == meta.index;
+                let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
                 let key_clone = fav_key.clone();
                 let title_clone = meta.title.to_string();
 
-                Some(
-                    div()
-                        .id(SharedString::from(format!("fav-card-{idx}")))
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(10.0))
-                        .bg(if is_active {
-                            rgba(palette::ACCENT_SOFT)
-                        } else {
-                            rgb(palette::BG_TILE)
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            rgba(palette::ACCENT_BORDER_STRONG)
-                        } else {
-                            rgb(palette::BORDER)
-                        })
-                        .when(connected && !busy, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(rgb(palette::BG_HOVER))
-                                        .border_color(rgba(palette::ACCENT_BORDER))
-                                })
-                                .on_click(cx.listener(move |this, _ev, window, cx| {
-                                    this.apply_preset(hw_idx, window, cx);
-                                }))
-                        })
-                        .when(!connected || busy, |el| el.opacity(0.65))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .size(px(28.0))
-                                .flex_shrink_0()
-                                .rounded(px(7.0))
-                                .bg(rgb(palette::BG_PANEL))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.0))
-                                .text_color(if is_active {
-                                    rgb(palette::ACCENT)
-                                } else {
-                                    rgb(meta.accent_hex)
-                                })
-                                .child(hw_preset_glyph(meta.index)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_active {
-                                    rgb(palette::ACCENT)
-                                } else {
-                                    rgb(palette::TEXT_PRIMARY)
-                                })
-                                .child(meta.title),
-                        )
-                        .child(render_star_button(
-                            SharedString::from(format!("fav-unstar-{idx}")),
-                            true,
-                            view.fav_star_anim_gen > 0
-                                && view.last_toggled_fav_key.as_deref() == Some(key_clone.as_str()),
-                            view.fav_star_anim_gen,
-                            key_clone,
-                            title_clone,
-                            cx,
-                        ))
-                        .into_any_element(),
-                )
+                let tile = div()
+                    .id(SharedString::from(format!("fav-card-{fav_key}")))
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .when(connected && !busy, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(palette::BG_HOVER))
+                                    .border_color(rgba(palette::ACCENT_BORDER))
+                            })
+                            .active(|s| {
+                                s.bg(rgb(palette::BG_PANEL))
+                                    .border_color(rgba(palette::ACCENT_BORDER))
+                            })
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.apply_preset(hw_idx, window, cx);
+                            }))
+                    })
+                    .when(!connected || busy, |el| el.opacity(0.65))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(rgb(palette::BG_PANEL))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(if is_active {
+                                rgb(palette::ACCENT)
+                            } else {
+                                rgb(meta.accent_hex)
+                            })
+                            .child(hw_preset_glyph(meta.index)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_active {
+                                rgb(palette::ACCENT)
+                            } else {
+                                rgb(palette::TEXT_PRIMARY)
+                            })
+                            .child(s.hw_title(meta.index, meta.title)),
+                    )
+                    .child(render_star_button(
+                        SharedString::from(format!("fav-unstar-{idx}")),
+                        true,
+                        view.fav_star_anim_gen > 0
+                            && view.last_toggled_fav_key.as_deref() == Some(key_clone.as_str()),
+                        view.fav_star_anim_gen,
+                        key_clone,
+                        title_clone,
+                        cx,
+                    ))
+                    .with_spring(
+                        SharedString::from(format!("fav-spring-{fav_key}")),
+                        SpringAnimation::new(motion::SPRING_SNAP).to(active_target),
+                        |card, emphasis| {
+                            let t = emphasis.clamp(0.0, 1.0);
+                            let bg =
+                                motion::lerp_rgb_alpha(palette::BG_TILE, 0xFF, 0x162429, 0xFF, t);
+                            let border = motion::lerp_rgb_alpha(
+                                palette::BORDER,
+                                0xFF,
+                                palette::ACCENT,
+                                0x88,
+                                t,
+                            );
+                            card.bg(bg).border_color(border)
+                        },
+                    )
+                    .into_any_element();
+
+                Some(wrap_fav_tile_transition(tile, fav_key, view))
             } else {
                 let preset = view
                     .saved_presets
@@ -1027,6 +1119,7 @@ fn render_favorites_section(
                 let is_active = connected
                     && active_eq_index == RAYS_PEQ_INDEX
                     && active_saved_id == Some(preset.id.as_str());
+                let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
                 let (badge, accent_hex) = preset_badge_and_accent(&preset.id);
                 let game_icon = game_icon_for_preset(&preset.id, &preset.title);
                 let id_apply = preset.id.clone();
@@ -1034,93 +1127,104 @@ fn render_favorites_section(
                 let key_clone = fav_key.clone();
                 let title_star = preset.title.clone();
 
-                Some(
-                    div()
-                        .id(SharedString::from(format!("fav-card-{idx}")))
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(10.0))
-                        .bg(if is_active {
-                            rgba(palette::ACCENT_SOFT)
-                        } else {
-                            rgb(palette::BG_TILE)
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            rgba(palette::ACCENT_BORDER_STRONG)
-                        } else {
-                            rgb(palette::BORDER)
-                        })
-                        .when(connected && !busy, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(rgb(palette::BG_HOVER))
-                                        .border_color(rgba(palette::ACCENT_BORDER))
-                                })
-                                .on_click(cx.listener(move |this, _ev, window, cx| {
-                                    this.apply_saved_preset(
-                                        id_apply.clone(),
-                                        title_apply.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .when(!connected || busy, |el| el.opacity(0.65))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(if let Some(icon) = game_icon {
-                            render_game_icon(
-                                icon,
-                                28.0,
-                                7.0,
-                                if is_active { 0x22d3ee99 } else { 0xffffff1a },
-                            )
-                            .into_any_element()
-                        } else {
-                            div()
-                                .size(px(28.0))
-                                .flex_shrink_0()
-                                .rounded(px(7.0))
-                                .bg(rgb(palette::BG_PANEL))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(accent_hex))
-                                .child(badge)
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_active {
-                                    rgb(palette::ACCENT)
-                                } else {
-                                    rgb(palette::TEXT_PRIMARY)
-                                })
-                                .child(compact_preset_title(&preset.title)),
+                let tile = div()
+                    .id(SharedString::from(format!("fav-card-{fav_key}")))
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .when(connected && !busy, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(palette::BG_HOVER))
+                                    .border_color(rgba(palette::ACCENT_BORDER))
+                            })
+                            .active(|s| {
+                                s.bg(rgb(palette::BG_PANEL))
+                                    .border_color(rgba(palette::ACCENT_BORDER))
+                            })
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.apply_saved_preset(
+                                    id_apply.clone(),
+                                    title_apply.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .when(!connected || busy, |el| el.opacity(0.65))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(if let Some(icon) = game_icon {
+                        render_game_icon(
+                            icon,
+                            28.0,
+                            7.0,
+                            if is_active { 0x22d3ee99 } else { 0xffffff1a },
                         )
-                        .child(render_star_button(
-                            SharedString::from(format!("fav-unstar-{idx}")),
-                            true,
-                            view.fav_star_anim_gen > 0
-                                && view.last_toggled_fav_key.as_deref() == Some(key_clone.as_str()),
-                            view.fav_star_anim_gen,
-                            key_clone,
-                            title_star,
-                            cx,
-                        ))
-                        .into_any_element(),
-                )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(rgb(palette::BG_PANEL))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(accent_hex))
+                            .child(badge)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_active {
+                                rgb(palette::ACCENT)
+                            } else {
+                                rgb(palette::TEXT_PRIMARY)
+                            })
+                            .child(compact_preset_title(&preset.title)),
+                    )
+                    .child(render_star_button(
+                        SharedString::from(format!("fav-unstar-{idx}")),
+                        true,
+                        view.fav_star_anim_gen > 0
+                            && view.last_toggled_fav_key.as_deref() == Some(key_clone.as_str()),
+                        view.fav_star_anim_gen,
+                        key_clone,
+                        title_star,
+                        cx,
+                    ))
+                    .with_spring(
+                        SharedString::from(format!("fav-spring-{fav_key}")),
+                        SpringAnimation::new(motion::SPRING_SNAP).to(active_target),
+                        |card, emphasis| {
+                            let t = emphasis.clamp(0.0, 1.0);
+                            let bg =
+                                motion::lerp_rgb_alpha(palette::BG_TILE, 0xFF, 0x162429, 0xFF, t);
+                            let border = motion::lerp_rgb_alpha(
+                                palette::BORDER,
+                                0xFF,
+                                palette::ACCENT,
+                                0x88,
+                                t,
+                            );
+                            card.bg(bg).border_color(border)
+                        },
+                    )
+                    .into_any_element();
+
+                Some(wrap_fav_tile_transition(tile, fav_key, view))
             }
         })
         .collect();
@@ -1234,7 +1338,10 @@ fn render_official_game_presets_section(
                             s.bg(rgb(palette::BG_HOVER))
                                 .border_color(rgb(palette::TEXT_MUTED))
                         })
-                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                        .active(|s| {
+                            s.bg(rgb(palette::BG_PANEL))
+                                .border_color(rgba(palette::ACCENT_BORDER))
+                        })
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.apply_saved_preset(
                                 id_apply.clone(),
@@ -1477,7 +1584,10 @@ fn render_saved_presets_section(
                             s.bg(rgb(palette::BG_HOVER))
                                 .border_color(rgb(palette::TEXT_MUTED))
                         })
-                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                        .active(|s| {
+                            s.bg(rgb(palette::BG_PANEL))
+                                .border_color(rgba(palette::ACCENT_BORDER))
+                        })
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.apply_saved_preset(
                                 id_apply.clone(),

@@ -128,10 +128,11 @@ pub fn collect_popover_actions(
     batch
 }
 
-/// Computes the top-left logical `(x, y)` origin for a popover of size `(popover_w, popover_h)`
-/// triggered near `(cursor_x, cursor_y)` within the monitor work area `(work_x, work_y, work_w, work_h)`.
+/// Computes `(origin_x, origin_y, opens_upward)` for a tray popover near `(cursor_x, cursor_y)`
+/// within the monitor work area. `opens_upward` is `true` when anchored above a bottom taskbar
+/// and `false` when opening below a top taskbar.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_popover_origin(
+pub fn compute_popover_placement(
     cursor_x: f32,
     cursor_y: f32,
     popover_w: f32,
@@ -140,7 +141,7 @@ pub fn compute_popover_origin(
     work_y: f32,
     work_w: f32,
     work_h: f32,
-) -> (f32, f32) {
+) -> (f32, f32, bool) {
     let safe_w = if work_w.is_finite() && work_w > 0.0 {
         work_w
     } else {
@@ -171,12 +172,32 @@ pub fn compute_popover_origin(
     let min_y = safe_wy + SCREEN_MARGIN;
     let max_y = (safe_wy + safe_h - popover_h - SCREEN_MARGIN).max(min_y);
     let above_y = cy - popover_h - CURSOR_GAP;
-    let y = if above_y >= min_y {
+    let opens_upward = above_y >= min_y;
+    let y = if opens_upward {
         above_y.clamp(min_y, max_y)
     } else {
         (cy + CURSOR_GAP).clamp(min_y, max_y)
     };
 
+    (x, y, opens_upward)
+}
+
+/// Computes the top-left logical `(x, y)` origin for a popover of size `(popover_w, popover_h)`
+/// triggered near `(cursor_x, cursor_y)` within the monitor work area `(work_x, work_y, work_w, work_h)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_popover_origin(
+    cursor_x: f32,
+    cursor_y: f32,
+    popover_w: f32,
+    popover_h: f32,
+    work_x: f32,
+    work_y: f32,
+    work_w: f32,
+    work_h: f32,
+) -> (f32, f32) {
+    let (x, y, _) = compute_popover_placement(
+        cursor_x, cursor_y, popover_w, popover_h, work_x, work_y, work_w, work_h,
+    );
     (x, y)
 }
 
@@ -210,6 +231,7 @@ pub struct TrayPopoverView {
     backend: Arc<AppBackend>,
     action_tx: Sender<PopoverAction>,
     tray_icon_tx: Option<Sender<RgbaImage>>,
+    opens_upward: bool,
     active_tab: TrayTab,
     tab_gen: u64,
     device_status: DeviceStatusDto,
@@ -218,6 +240,8 @@ pub struct TrayPopoverView {
     saved_presets: Vec<SavedPreset>,
     favorites: Vec<String>,
     active_saved_preset_id: Option<String>,
+    last_applied_key: Option<String>,
+    apply_confirm_gen: u64,
     busy: bool,
     status_hint: Option<String>,
     status_is_error: bool,
@@ -251,6 +275,7 @@ impl TrayPopoverView {
         backend: Arc<AppBackend>,
         action_tx: Sender<PopoverAction>,
         tray_icon_tx: Option<Sender<RgbaImage>>,
+        opens_upward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -343,6 +368,7 @@ impl TrayPopoverView {
             backend,
             action_tx,
             tray_icon_tx,
+            opens_upward,
             active_tab: TrayTab::Presets,
             tab_gen: 0,
             device_status: DeviceStatusDto::disconnected(),
@@ -351,6 +377,8 @@ impl TrayPopoverView {
             saved_presets,
             favorites,
             active_saved_preset_id,
+            last_applied_key: None,
+            apply_confirm_gen: 0,
             busy: false,
             status_hint: None,
             status_is_error: false,
@@ -521,7 +549,13 @@ impl TrayPopoverView {
                         let gain = status.global_gain_db;
                         view.device_status = status;
                         view.sync_gain_slider(gain, window, cx);
-                        view.status_hint = None;
+                        view.last_applied_key = Some(hardware_favorite_key(preset_index));
+                        view.apply_confirm_gen = view.apply_confirm_gen.wrapping_add(1);
+                        view.set_hint(
+                            format!("✓ Applied {}", preset_short_name(preset_index)),
+                            false,
+                            cx,
+                        );
                         emit_state_changed(&view.action_tx);
                     }
                     Err(err) => {
@@ -552,6 +586,7 @@ impl TrayPopoverView {
         self.busy = true;
         cx.notify();
 
+        let id_confirm = id.clone();
         let backend = self.backend.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -567,7 +602,9 @@ impl TrayPopoverView {
                         view.device_status = status;
                         view.sync_gain_slider(gain, window, cx);
                         view.active_saved_preset_id = view.backend.active_saved_preset_id();
-                        view.set_hint(format!("Active: {title}"), false, cx);
+                        view.last_applied_key = Some(id_confirm);
+                        view.apply_confirm_gen = view.apply_confirm_gen.wrapping_add(1);
+                        view.set_hint(format!("✓ Active: {title}"), false, cx);
                         emit_state_changed(&view.action_tx);
                     }
                     Err(err) => {
@@ -624,22 +661,38 @@ impl TrayPopoverView {
         match self.backend.set_game_mode_enabled(enabled) {
             Ok(status) => {
                 self.game_status = status;
+                self.set_hint(
+                    if enabled {
+                        "✓ Auto Game Mode: On"
+                    } else {
+                        "Auto Game Mode: Paused"
+                    },
+                    false,
+                    cx,
+                );
                 emit_state_changed(&self.action_tx);
             }
             Err(err) => self.set_hint(format!("Game mode error: {err}"), true, cx),
         }
-        cx.notify();
     }
 
     fn toggle_revert_on_exit(&mut self, revert: bool, cx: &mut Context<Self>) {
         match self.backend.set_game_mode_revert_on_exit(revert) {
             Ok(status) => {
                 self.game_status = status;
+                self.set_hint(
+                    if revert {
+                        "✓ Revert on game exit: On"
+                    } else {
+                        "Revert on game exit: Off"
+                    },
+                    false,
+                    cx,
+                );
                 emit_state_changed(&self.action_tx);
             }
             Err(err) => self.set_hint(format!("Game mode error: {err}"), true, cx),
         }
-        cx.notify();
     }
 
     fn add_game_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1088,6 +1141,10 @@ impl TrayPopoverView {
                 let accent_hex = preset.accent_hex;
                 let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
                 let fav_key = hardware_favorite_key(preset.index);
+                let just_applied = is_active
+                    && self.apply_confirm_gen > 0
+                    && self.last_applied_key.as_deref() == Some(fav_key.as_str());
+                let confirm_gen = self.apply_confirm_gen;
 
                 div()
                     .id(SharedString::from(format!(
@@ -1140,10 +1197,22 @@ impl TrayPopoverView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child(preset.title),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(tray_palette::TEXT_PRIMARY))
+                                            .child(preset.title),
+                                    )
+                                    .when(just_applied, |row| {
+                                        row.child(render_tray_confirm_check((
+                                            "tray-hw-check",
+                                            confirm_gen,
+                                        )))
+                                    }),
                             )
                             .child(
                                 div()
@@ -2240,6 +2309,26 @@ impl TrayPopoverView {
     }
 }
 
+fn render_tray_confirm_check(anim_id: (&'static str, u64)) -> impl IntoElement {
+    div()
+        .relative()
+        .px(px(4.5))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(rgba(0x2dd48f22))
+        .border_1()
+        .border_color(rgba(0x2dd48f66))
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(tray_palette::SUCCESS))
+        .child("✓")
+        .with_animation(
+            anim_id,
+            motion::enter_animation(motion::DURATION_MICRO),
+            |badge, t| badge.opacity(t).top(px(2.0 * (1.0 - t))),
+        )
+}
+
 fn info_row(label: &'static str, value: String) -> impl IntoElement {
     div()
         .w_full()
@@ -2324,6 +2413,7 @@ impl Render for TrayPopoverView {
                 .into_any_element()
         };
 
+        let opens_upward = self.opens_upward;
         div()
             .relative()
             .size_full()
@@ -2338,10 +2428,10 @@ impl Render for TrayPopoverView {
             .with_animation(
                 "tray-popover-enter",
                 motion::enter_animation(motion::DURATION_POPOVER),
-                |shell, t| {
+                move |shell, t| {
                     shell
                         .opacity(t)
-                        .top(px(motion::SLIDE_POPOVER_PX * (1.0 - t)))
+                        .top(px(motion::popover_entrance_offset_px(t, opens_upward)))
                 },
             )
             // Header ("MOONDROP Switch" + GAME pill + shortcut & refresh icons)
@@ -2408,16 +2498,7 @@ impl Render for TrayPopoverView {
                                                 .size(px(5.5))
                                                 .flex_shrink_0()
                                                 .rounded(px(99.0))
-                                                .bg(rgb(tray_palette::SUCCESS))
-                                                .with_animation(
-                                                    "tray-game-dot-breath",
-                                                    motion::breath_animation(),
-                                                    |dot, phase| {
-                                                        dot.opacity(motion::sine_breath(
-                                                            phase, 0.45, 1.0,
-                                                        ))
-                                                    },
-                                                ),
+                                                .bg(rgb(tray_palette::SUCCESS)),
                                         )
                                         .child(
                                             div()
@@ -2711,7 +2792,7 @@ mod tests {
 
     #[test]
     fn compute_popover_origin_handles_top_taskbar_and_secondary_monitor_offset() {
-        let (x, y) = compute_popover_origin(
+        let (x, y, opens_upward) = compute_popover_placement(
             2000.0,
             24.0,
             POPOVER_WIDTH,
@@ -2721,10 +2802,23 @@ mod tests {
             1920.0,
             1080.0,
         );
+        assert!(!opens_upward);
         assert!(x >= 1920.0 + SCREEN_MARGIN);
         assert!(x + POPOVER_WIDTH <= 3840.0 - SCREEN_MARGIN);
         assert!(y >= 24.0 + CURSOR_GAP - 0.1);
         assert!(y + POPOVER_HEIGHT <= 1080.0 - SCREEN_MARGIN);
+
+        let (_, _, bottom_upward) = compute_popover_placement(
+            1880.0,
+            1060.0,
+            POPOVER_WIDTH,
+            POPOVER_HEIGHT,
+            0.0,
+            0.0,
+            1920.0,
+            1040.0,
+        );
+        assert!(bottom_upward);
     }
 
     #[test]

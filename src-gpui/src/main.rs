@@ -19,7 +19,7 @@ use moondrop_hub_gpui::tray::{TrayController, TrayEvent};
 use moondrop_hub_gpui::ui;
 use moondrop_hub_gpui::ui::hub_webview::HubWebView;
 use moondrop_hub_gpui::ui::tray_popover::{
-    collect_popover_actions, compute_popover_origin, PopoverAction, TrayPopoverView,
+    collect_popover_actions, compute_popover_placement, PopoverAction, TrayPopoverView,
     POPOVER_HEIGHT, POPOVER_WIDTH,
 };
 use moondrop_hub_gpui::ui::MoondropAppView;
@@ -262,7 +262,7 @@ fn toggle_popover_window(
 
     let cursor_x_logical = (cursor_x_phys as f32) / scale_factor;
     let cursor_y_logical = (cursor_y_phys as f32) / scale_factor;
-    let (origin_x, origin_y) = compute_popover_origin(
+    let (origin_x, origin_y, opens_upward) = compute_popover_placement(
         cursor_x_logical,
         cursor_y_logical,
         POPOVER_WIDTH,
@@ -292,7 +292,16 @@ fn toggle_popover_window(
     };
 
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| TrayPopoverView::new(backend, action_tx, Some(tray_icon_tx), window, cx))
+        cx.new(|cx| {
+            TrayPopoverView::new(
+                backend,
+                action_tx,
+                Some(tray_icon_tx),
+                opens_upward,
+                window,
+                cx,
+            )
+        })
     });
 
     cx.spawn(async move |_cx| {

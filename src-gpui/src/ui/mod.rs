@@ -28,8 +28,8 @@ use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement as _, PathBuilder, PathPromptOptions, Pixels, Render,
-    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
-    Window, WindowControlArea,
+    ScrollEvent, ScrollHandle, SharedString, SpringAnimation, StatefulInteractiveElement as _,
+    Styled, Subscription, Window, WindowControlArea,
 };
 
 use crate::backup::{
@@ -87,6 +87,7 @@ pub(crate) mod palette {
     pub const ACCENT_ACTIVE: u32 = 0x06b6d4;
     pub const ACCENT_SOFT: u32 = 0x22d3ee24;
     pub const ACCENT_BORDER: u32 = 0x22d3ee59;
+    pub const ACCENT_BORDER_SEGMENT: u32 = 0x22d3ee6b;
     pub const ACCENT_BORDER_STRONG: u32 = 0x22d3ee8c;
     pub const SUCCESS: u32 = 0x2dd48f;
     pub const WARNING: u32 = 0xf5a524;
@@ -228,6 +229,16 @@ impl NavTab {
         }
     }
 
+    pub fn primary_index(self) -> Option<usize> {
+        match self {
+            Self::Presets => Some(0),
+            Self::Peq => Some(1),
+            Self::Community => Some(2),
+            Self::GameMode => Some(3),
+            Self::Settings => None,
+        }
+    }
+
     pub fn rail_label(self) -> &'static str {
         match self {
             Self::Presets => "Presets",
@@ -347,6 +358,148 @@ fn default_backup_directory() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Visual accent tone for the unified sliding segmented control capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentedTone {
+    Cyan,
+    Amber,
+}
+
+/// Callback type for a sliding segmented control option.
+pub(crate) type SegmentClickHandler = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
+/// Option entry for `render_sliding_segmented_control`.
+pub(crate) struct SegmentedOption {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub disabled: bool,
+    pub on_click: SegmentClickHandler,
+}
+
+/// Unified equal-width segmented control with an interruptible critically-damped sliding capsule
+/// (`SPRING_INDICATOR`), concentric inner radius, consistent typography weight (zero layout shift),
+/// and automatic `cx.reduce_motion()` snap compliance.
+pub(crate) fn render_sliding_segmented_control(
+    spring_id: impl Into<SharedString>,
+    selected_index: Option<usize>,
+    slot_width_px: f32,
+    compact: bool,
+    tone: SegmentedTone,
+    options: Vec<SegmentedOption>,
+) -> impl IntoElement {
+    let count = options.len().max(1);
+    let geo = motion::SegmentedGeometry::new(count, slot_width_px, compact);
+    let spring_base: SharedString = spring_id.into();
+    let vis_target = if selected_index.is_some() {
+        1.0_f32
+    } else {
+        0.0_f32
+    };
+    let active_idx = selected_index.unwrap_or(0).min(count - 1);
+    let target_left = geo.capsule_left_px(active_idx, count);
+    let (track_border, capsule_bg, capsule_border, active_text) = match tone {
+        SegmentedTone::Cyan => (
+            rgb(palette::BORDER),
+            rgba(palette::ACCENT_SOFT),
+            rgba(palette::ACCENT_BORDER_SEGMENT),
+            rgb(palette::ACCENT),
+        ),
+        SegmentedTone::Amber => (
+            rgba(0xf5a52488),
+            rgba(0xf5a52426),
+            rgba(0xf5a5247a),
+            rgb(palette::WARNING),
+        ),
+    };
+    let text_px = if compact { 10.5 } else { 11.5 };
+
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(geo.track_width_px + 2.0))
+        .h(px(geo.track_height_px + 2.0))
+        .rounded(px(geo.outer_radius_px))
+        .bg(rgb(palette::BG_APP))
+        .border_1()
+        .border_color(track_border)
+        .overflow_hidden()
+        // Interruptible spring-driven active capsule sliding underneath option labels
+        .child(div().absolute().inset_0().with_spring(
+            SharedString::from(format!("{spring_base}-vis")),
+            SpringAnimation::new(motion::SPRING_SNAP).to(vis_target),
+            move |wrap, vis| {
+                wrap.opacity(vis.clamp(0.0, 1.0)).child(
+                    div()
+                        .absolute()
+                        .top(px(geo.pad_px))
+                        .w(px(geo.slot_width_px))
+                        .h(px(geo.capsule_height_px))
+                        .rounded(px(geo.inner_radius_px))
+                        .bg(capsule_bg)
+                        .border_1()
+                        .border_color(capsule_border)
+                        .with_spring(
+                            SharedString::from(format!("{spring_base}-x")),
+                            SpringAnimation::new(motion::SPRING_INDICATOR).to(target_left),
+                            |capsule, x| capsule.left(px(x)),
+                        ),
+                )
+            },
+        ))
+        // Equal-width interactive option buttons
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h_full()
+                .px(px(geo.pad_px))
+                .py(px(geo.pad_px))
+                .flex()
+                .items_center()
+                .children(options.into_iter().enumerate().map(move |(idx, opt)| {
+                    let is_selected = selected_index == Some(idx);
+                    let disabled = opt.disabled;
+                    let on_click = opt.on_click;
+                    div()
+                        .id(opt.id)
+                        .w(px(geo.slot_width_px))
+                        .h_full()
+                        .px(px(4.0))
+                        .rounded(px(geo.inner_radius_px))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(text_px))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(if is_selected {
+                            active_text
+                        } else if disabled {
+                            rgb(palette::TEXT_MUTED)
+                        } else {
+                            rgb(palette::TEXT_SECONDARY)
+                        })
+                        .when(!disabled, |el| {
+                            el.cursor_pointer()
+                                .when(!is_selected, |el| {
+                                    el.hover(|s| s.text_color(rgb(palette::TEXT_PRIMARY)))
+                                        .active(|s| s.bg(rgba(0xffffff0a)))
+                                })
+                                .on_click(move |ev, window, cx| {
+                                    (on_click)(ev, window, cx);
+                                })
+                        })
+                        .when(disabled, |el| el.opacity(0.55))
+                        .child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(opt.label),
+                        )
+                })),
+        )
+}
+
 /// Main GPUI window root view (rendered inside `gpui_kit::component::Root`).
 pub struct MoondropAppView {
     pub(crate) backend: Arc<AppBackend>,
@@ -354,6 +507,7 @@ pub struct MoondropAppView {
     pub(crate) open_backup_webview_tx: Option<Sender<()>>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) active_tab: NavTab,
+    pub(crate) last_primary_nav_index: usize,
     pub(crate) tab_transition_gen: u64,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) sidebar_toggle_gen: u64,
@@ -366,10 +520,17 @@ pub struct MoondropAppView {
     pub(crate) active_saved_preset_id: Option<String>,
     pub(crate) presets_search_input: Entity<InputState>,
     pub(crate) presets_filter_gen: u64,
+    pub(crate) stat_active_eq_key: String,
+    pub(crate) stat_active_eq_gen: u64,
+    pub(crate) stat_game_rules_counts: (usize, usize),
+    pub(crate) stat_game_rules_gen: u64,
     pub(crate) last_applied_preset_key: Option<String>,
     pub(crate) preset_apply_confirm_gen: u64,
     pub(crate) last_toggled_fav_key: Option<String>,
+    pub(crate) last_fav_was_added: bool,
     pub(crate) fav_star_anim_gen: u64,
+    pub(crate) fav_removing_key: Option<String>,
+    pub(crate) fav_remove_gen: u64,
     pub(crate) status_message: Option<String>,
     pub(crate) status_seq: u64,
     pub(crate) status_is_error: bool,
@@ -382,6 +543,7 @@ pub struct MoondropAppView {
     pub(crate) gain_display_from_db: f32,
     pub(crate) gain_glide_gen: u64,
     pub(crate) peq_bands: [PeqBand; RAYS_PEQ_BAND_COUNT],
+    pub(crate) peq_fader_gains_from: [f32; RAYS_PEQ_BAND_COUNT],
     pub(crate) peq_pre_gain_db: f32,
     pub(crate) peq_pre_gain_slider: Entity<SliderState>,
     pub(crate) peq_ab: PeqAbCompare,
@@ -391,8 +553,11 @@ pub struct MoondropAppView {
     pub(crate) peq_curve_anim_from: Vec<f32>,
     pub(crate) peq_target_anim_from: Option<Vec<f32>>,
     pub(crate) peq_curve_anim_gen: u64,
+    pub(crate) peq_drag_start_gen: u64,
     pub(crate) peq_drag_settle_band: Option<usize>,
     pub(crate) peq_drag_settle_gen: u64,
+    pub(crate) peq_hovered_chart_band: Option<usize>,
+    pub(crate) peq_hover_anim_gen: u64,
     pub(crate) peq_dirty: bool,
     pub(crate) peq_loaded_from_device: bool,
     // Advanced EQ website multi-curve lines state (Original FR, Equalized FR, Target, Per-Band)
@@ -432,6 +597,8 @@ pub struct MoondropAppView {
     pub(crate) game_picker_open_gen: u64,
     pub(crate) game_picker_loading: bool,
     pub(crate) running_exes: Vec<String>,
+    pub(crate) last_added_game_rule_exe: Option<String>,
+    pub(crate) game_rule_add_gen: u64,
     // Settings & Live Tray Icon Editor state
     pub(crate) autostart_enabled: bool,
     pub(crate) lightweight_mode: bool,
@@ -643,12 +810,17 @@ impl MoondropAppView {
             }
         });
 
+        let initial_rules_counts = (
+            game_status.rules.iter().filter(|r| r.enabled).count(),
+            game_status.rules.len(),
+        );
         let mut view = Self {
             backend,
             tray_icon_tx,
             open_backup_webview_tx,
             focus_handle,
             active_tab: initial_tab,
+            last_primary_nav_index: initial_tab.primary_index().unwrap_or(0),
             tab_transition_gen: 0,
             sidebar_collapsed,
             sidebar_toggle_gen: 0,
@@ -661,10 +833,17 @@ impl MoondropAppView {
             active_saved_preset_id,
             presets_search_input,
             presets_filter_gen: 0,
+            stat_active_eq_key: String::new(),
+            stat_active_eq_gen: 0,
+            stat_game_rules_counts: initial_rules_counts,
+            stat_game_rules_gen: 0,
             last_applied_preset_key: None,
             preset_apply_confirm_gen: 0,
             last_toggled_fav_key: None,
+            last_fav_was_added: false,
             fav_star_anim_gen: 0,
+            fav_removing_key: None,
+            fav_remove_gen: 0,
             status_message: None,
             status_seq: 0,
             status_is_error: false,
@@ -677,6 +856,7 @@ impl MoondropAppView {
             gain_display_from_db: 0.0,
             gain_glide_gen: 0,
             peq_bands: default_flat_bands(),
+            peq_fader_gains_from: [0.0; RAYS_PEQ_BAND_COUNT],
             peq_pre_gain_db: 0.0,
             peq_pre_gain_slider,
             peq_ab: PeqAbCompare::default(),
@@ -686,8 +866,11 @@ impl MoondropAppView {
             peq_curve_anim_from: vec![0.0; PEQ_CURVE_POINTS],
             peq_target_anim_from: None,
             peq_curve_anim_gen: 0,
+            peq_drag_start_gen: 0,
             peq_drag_settle_band: None,
             peq_drag_settle_gen: 0,
+            peq_hovered_chart_band: None,
+            peq_hover_anim_gen: 0,
             peq_dirty: false,
             peq_loaded_from_device: false,
             peq_fr_mode: true,
@@ -724,6 +907,8 @@ impl MoondropAppView {
             game_picker_open_gen: 0,
             game_picker_loading: false,
             running_exes: Vec::new(),
+            last_added_game_rule_exe: None,
+            game_rule_add_gen: 0,
             autostart_enabled,
             lightweight_mode,
             animations_enabled,
@@ -987,8 +1172,48 @@ impl MoondropAppView {
         let freqs = log_spaced_frequencies(PEQ_CURVE_POINTS);
         self.peq_curve_anim_from =
             evaluate_response_curve_db(&self.peq_bands, self.peq_pre_gain_db, &freqs);
+        self.peq_fader_gains_from = std::array::from_fn(|i| self.peq_bands[i].gain);
         self.peq_target_anim_from = None;
         self.peq_curve_anim_gen = self.peq_curve_anim_gen.wrapping_add(1);
+    }
+
+    /// Computes a stable identity key for the top "Active EQ" summary stat card so subtle
+    /// value-change transitions fire only when the displayed EQ actually changes after initial load.
+    fn compute_stat_active_eq_key(&self) -> String {
+        if !self.device_status.connected {
+            return "offline".to_string();
+        }
+        if self.device_status.active_eq_index == RAYS_PEQ_INDEX {
+            format!(
+                "peq:{}",
+                self.active_saved_preset_id.as_deref().unwrap_or("custom")
+            )
+        } else {
+            format!("hw:{}", self.device_status.active_eq_index)
+        }
+    }
+
+    /// Updates stat-card change generations only after initial sync and only when a value changed.
+    fn sync_stat_change_trackers(&mut self, allow_animate: bool) {
+        let next_eq_key = self.compute_stat_active_eq_key();
+        if self.stat_active_eq_key.is_empty() {
+            self.stat_active_eq_key = next_eq_key;
+        } else if self.stat_active_eq_key != next_eq_key {
+            self.stat_active_eq_key = next_eq_key;
+            if allow_animate && self.status_synced_once {
+                self.stat_active_eq_gen = self.stat_active_eq_gen.wrapping_add(1);
+            }
+        }
+
+        let enabled_rules = self.game_status.rules.iter().filter(|r| r.enabled).count();
+        let total_rules = self.game_status.rules.len();
+        let next_counts = (enabled_rules, total_rules);
+        if self.stat_game_rules_counts != next_counts {
+            self.stat_game_rules_counts = next_counts;
+            if allow_animate && self.status_synced_once {
+                self.stat_game_rules_gen = self.stat_game_rules_gen.wrapping_add(1);
+            }
+        }
     }
 
     /// Cleanly exits Flat (B) compare mode back to preserved Custom (A) before a band/fader edit.
@@ -1193,6 +1418,7 @@ impl MoondropAppView {
         self.favorites = self.backend.favorites();
         self.active_saved_preset_id = self.backend.active_saved_preset_id();
         self.language = self.backend.language();
+        self.sync_stat_change_trackers(true);
         cx.notify();
     }
 
@@ -1261,9 +1487,34 @@ impl MoondropAppView {
     pub(crate) fn toggle_favorite(&mut self, key: String, label: String, cx: &mut Context<Self>) {
         match self.backend.toggle_favorite(&key) {
             Ok((favs, is_fav)) => {
-                self.favorites = favs;
-                self.last_toggled_fav_key = Some(key);
+                self.last_toggled_fav_key = Some(key.clone());
+                self.last_fav_was_added = is_fav;
                 self.fav_star_anim_gen = self.fav_star_anim_gen.wrapping_add(1);
+
+                if is_fav || cx.reduce_motion() {
+                    self.fav_removing_key = None;
+                    self.favorites = favs;
+                } else {
+                    // Keep the unpinned tile mounted briefly while it fades out smoothly,
+                    // then commit the updated list cleanly without snapping.
+                    self.fav_removing_key = Some(key.clone());
+                    self.fav_remove_gen = self.fav_remove_gen.wrapping_add(1);
+                    let remove_gen = self.fav_remove_gen;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(motion::DURATION_TOAST_EXIT)
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.fav_remove_gen == remove_gen {
+                                view.fav_removing_key = None;
+                                view.favorites = view.backend.favorites();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+
                 self.set_status_message(
                     if is_fav {
                         format!("★ Added \"{label}\" to Favourites")
@@ -1358,6 +1609,9 @@ impl MoondropAppView {
     ) {
         if self.active_tab != tab {
             self.active_tab = tab;
+            if let Some(idx) = tab.primary_index() {
+                self.last_primary_nav_index = idx;
+            }
             self.settings_confirm_reset = false;
             self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
             self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -1510,6 +1764,7 @@ impl MoondropAppView {
                 .await;
 
             let _ = this.update_in(cx, |view, window, cx| {
+                let was_synced = view.status_synced_once;
                 view.status_synced_once = true;
                 match result {
                     Ok(status) => {
@@ -1517,6 +1772,7 @@ impl MoondropAppView {
                         let connected = status.connected;
                         view.device_status = status;
                         view.sync_global_gain_slider(gain, window, cx);
+                        view.sync_stat_change_trackers(was_synced);
                         if show_sync_toast {
                             let msg = if connected {
                                 view.strings().toast_device_synced
@@ -1574,6 +1830,7 @@ impl MoondropAppView {
                         view.last_applied_preset_key = Some(hardware_favorite_key(preset_index));
                         view.preset_apply_confirm_gen =
                             view.preset_apply_confirm_gen.wrapping_add(1);
+                        view.sync_stat_change_trackers(true);
                         view.set_status_message(
                             format!("Preset saved: {}", preset_short_name(preset_index)),
                             cx,
@@ -1977,22 +2234,39 @@ impl MoondropAppView {
         self.peq_drag_start_snapshot = Some(self.current_peq_snapshot());
         self.peq_selected_band = Some(band_idx);
         self.peq_dragging_chart_band = Some(band_idx);
+        self.peq_hovered_chart_band = None;
         self.peq_drag_settle_band = None;
+        self.peq_drag_start_gen = self.peq_drag_start_gen.wrapping_add(1);
         // Disable 180ms morph during live drag so the curve tracks the pointer 1:1 with zero lag.
         self.peq_curve_anim_gen = 0;
         self.apply_chart_pointer_position(band_idx, event.position, cx);
     }
 
-    /// Updates dragged band's frequency & gain smoothly while dragging on the FR graph.
+    /// Updates dragged band's frequency & gain smoothly while dragging, or tracks node hover when idle.
     pub(crate) fn update_peq_chart_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(band_idx) = self.peq_dragging_chart_band else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.end_peq_chart_drag(cx);
+        if let Some(band_idx) = self.peq_dragging_chart_band {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.end_peq_chart_drag(cx);
+                return;
+            }
+            self.apply_chart_pointer_position(band_idx, event.position, cx);
             return;
         }
-        self.apply_chart_pointer_position(band_idx, event.position, cx);
+        let bounds = self.peq_chart_bounds.get();
+        let hovered = peq_view::pick_hovered_chart_band(bounds, event.position, self);
+        if self.peq_hovered_chart_band != hovered {
+            self.peq_hovered_chart_band = hovered;
+            if hovered.is_some() {
+                self.peq_hover_anim_gen = self.peq_hover_anim_gen.wrapping_add(1);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_peq_chart_hover(&mut self, cx: &mut Context<Self>) {
+        if self.peq_hovered_chart_band.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn end_peq_chart_drag(&mut self, cx: &mut Context<Self>) {
@@ -2300,6 +2574,7 @@ impl MoondropAppView {
                             view.peq_history.push(before, &after);
                             view.peq_dirty = true;
                             view.active_tab = NavTab::Peq;
+                            view.last_primary_nav_index = 1;
                             view.tab_transition_gen = view.tab_transition_gen.wrapping_add(1);
                             let msg = if let Some(db) = auto_pre {
                                 format!(
@@ -2443,6 +2718,7 @@ impl MoondropAppView {
                         view.last_applied_preset_key = Some(id_confirm);
                         view.preset_apply_confirm_gen =
                             view.preset_apply_confirm_gen.wrapping_add(1);
+                        view.sync_stat_change_trackers(true);
                         view.peq_ab.reset();
                         let before = view.current_peq_snapshot();
                         view.snapshot_peq_curve_before_change();
@@ -2516,6 +2792,7 @@ impl MoondropAppView {
         self.peq_loaded_from_device = true;
         self.peq_dirty = true;
         self.active_tab = NavTab::Peq;
+        self.last_primary_nav_index = 1;
         self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
         self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.main_smooth_scroll.reset();
@@ -2619,6 +2896,9 @@ impl MoondropAppView {
         ) {
             Ok(status) => {
                 self.game_status = status;
+                self.last_added_game_rule_exe = Some(norm_exe.clone());
+                self.game_rule_add_gen = self.game_rule_add_gen.wrapping_add(1);
+                self.sync_stat_change_trackers(true);
                 self.game_exe_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.game_display_input
@@ -2652,6 +2932,7 @@ impl MoondropAppView {
         ) {
             Ok(status) => {
                 self.game_status = status;
+                self.sync_stat_change_trackers(true);
                 self.set_status_message(
                     format!(
                         "{display_name}: {}",
@@ -2709,6 +2990,7 @@ impl MoondropAppView {
         match self.backend.remove_game_rule(exe_name) {
             Ok(status) => {
                 self.game_status = status;
+                self.sync_stat_change_trackers(true);
                 self.set_status_message(format!("Removed rule: {exe_name}"), cx);
             }
             Err(err) => self.set_status_message(format!("Delete failed: {err}"), cx),
@@ -2719,6 +3001,7 @@ impl MoondropAppView {
         match self.backend.reset_game_rules() {
             Ok(status) => {
                 self.game_status = status;
+                self.sync_stat_change_trackers(true);
                 self.set_status_message("Cleared all game rules", cx);
             }
             Err(err) => self.set_status_message(format!("Clear failed: {err}"), cx),
@@ -3017,6 +3300,7 @@ impl MoondropAppView {
                                 s.bg(rgb(palette::BG_HOVER))
                                     .border_color(rgb(palette::BORDER))
                             })
+                            .active(|s| s.bg(rgb(palette::BG_PANEL)))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.toggle_sidebar_collapsed(cx);
                             }))
@@ -3059,29 +3343,17 @@ impl MoondropAppView {
                                 s.bg(rgb(palette::BG_HOVER))
                                     .border_color(rgb(palette::BORDER))
                             })
+                            .active(|s| s.bg(rgb(palette::BG_PANEL)))
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.refresh_all(window, cx);
                             }))
-                            .child(if connected {
-                                div()
-                                    .size(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(99.0))
-                                    .bg(rgb(palette::SUCCESS))
-                                    .with_animation(
-                                        "topbar-conn-dot-breath",
-                                        motion::breath_animation(),
-                                        |d, phase| d.opacity(motion::sine_breath(phase, 0.55, 1.0)),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .size(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(99.0))
-                                    .bg(rgb(palette::TEXT_MUTED))
-                                    .into_any_element()
-                            })
+                            .child(div().size(px(6.0)).flex_shrink_0().rounded(px(99.0)).bg(
+                                if connected {
+                                    rgb(palette::SUCCESS)
+                                } else {
+                                    rgb(palette::TEXT_MUTED)
+                                },
+                            ))
                             .child(
                                 div()
                                     .max_w(px(200.0))
@@ -3186,6 +3458,7 @@ impl MoondropAppView {
                                     .border_color(rgba(palette::ACCENT_BORDER))
                                     .text_color(rgb(palette::ACCENT))
                             })
+                            .active(|st| st.bg(rgb(palette::BG_PANEL)))
                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                 this.set_language(current_lang.next(), window, cx);
                             }))
@@ -3203,6 +3476,7 @@ impl MoondropAppView {
                             .justify_center()
                             .when(!busy, |el| {
                                 el.hover(|s| s.bg(rgb(palette::BG_TILE)))
+                                    .active(|s| s.bg(rgb(palette::BG_PANEL)))
                                     .on_click(cx.listener(|this, _ev, window, cx| {
                                         if this.active_tab == NavTab::Community {
                                             let page = this.community_page.page_index.max(1);
@@ -3320,16 +3594,23 @@ impl MoondropAppView {
             }
         }
         let has_quick_entries = detected_game.is_some() || !quick_items.is_empty();
+        let sidebar_open_target = if self.sidebar_collapsed {
+            0.0_f32
+        } else {
+            1.0_f32
+        };
+        let is_primary_active = active_tab.primary_index().is_some();
+        let nav_pill_target_y = motion::nav_indicator_top_px(
+            active_tab
+                .primary_index()
+                .unwrap_or(self.last_primary_nav_index),
+        );
+        let nav_pill_vis_target = if is_primary_active { 1.0_f32 } else { 0.0_f32 };
 
-        let panel = div()
-            .w(px(204.0))
+        let inner_stack = div()
+            .w(px(motion::SIDEBAR_WIDTH_PX))
             .flex_shrink_0()
             .h_full()
-            .rounded(px(12.0))
-            .bg(rgb(palette::BG_PANEL))
-            .border_1()
-            .border_color(rgb(palette::BORDER_PANEL))
-            .overflow_hidden()
             .flex()
             .flex_col()
             // Brand Header: Electric Cyan 28x28 rounded square + MOONDROP HUB
@@ -3384,19 +3665,44 @@ impl MoondropAppView {
                             ),
                     ),
             )
-            // Primary Navigation List
+            // Primary Navigation List with interruptible spring-driven sliding active backdrop
             .child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(TOP_TABS.into_iter().map(|tab| {
-                        let is_active = tab == active_tab;
-                        render_sidebar_nav_item(tab, is_active, None, s, cx)
-                    })),
+                div().w_full().px(px(8.0)).pb(px(10.0)).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(motion::NAV_ITEM_GAP_PX))
+                        // Interruptible sliding active row highlight (fades cleanly when on Settings)
+                        .child(div().absolute().inset_0().with_spring(
+                            "sidebar-nav-pill-vis",
+                            SpringAnimation::new(motion::SPRING_SNAP).to(nav_pill_vis_target),
+                            move |wrap, vis| {
+                                wrap.opacity(vis.clamp(0.0, 1.0)).child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(motion::NAV_ITEM_HEIGHT_PX))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(palette::BG_NAV_ACTIVE))
+                                        .border_1()
+                                        .border_color(rgba(palette::ACCENT_BORDER))
+                                        .with_spring(
+                                            "sidebar-nav-pill-y",
+                                            SpringAnimation::new(motion::SPRING_INDICATOR)
+                                                .to(nav_pill_target_y),
+                                            |pill, y| pill.top(px(y)),
+                                        ),
+                                )
+                            },
+                        ))
+                        .children(TOP_TABS.into_iter().map(|tab| {
+                            let is_active = tab == active_tab;
+                            render_sidebar_nav_item(tab, is_active, false, None, s, cx)
+                        })),
+                ),
             )
             // Hairline divider
             .child(
@@ -3625,23 +3931,39 @@ impl MoondropAppView {
                     .child(render_sidebar_nav_item(
                         NavTab::Settings,
                         settings_active,
+                        true,
                         Some("Ctrl+,"),
                         s,
                         cx,
                     )),
             );
 
-        if self.sidebar_toggle_gen > 0 && !cx.reduce_motion() {
-            panel
-                .with_animation(
-                    ("sidebar-panel-enter", self.sidebar_toggle_gen),
-                    motion::enter_animation(motion::DURATION_MICRO),
-                    |el, t| el.opacity(t),
-                )
-                .into_any_element()
-        } else {
-            panel.into_any_element()
-        }
+        // Outer interruptible spring container: smoothly interpolates width (204 <-> 0),
+        // right margin (8 <-> 0), and inner fixed-width content opacity (1 <-> 0) with zero
+        // text reflow or layout squish, and snaps cleanly when `cx.reduce_motion()` is enabled.
+        div()
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .with_spring(
+                "sidebar-collapse-spring",
+                SpringAnimation::new(motion::SPRING_SIDEBAR).to(sidebar_open_target),
+                move |outer, progress| {
+                    let (w_px, mr_px, content_opacity) = motion::sidebar_layout_metrics(progress);
+                    if w_px <= 0.5 {
+                        outer.w(px(0.0)).mr(px(0.0))
+                    } else {
+                        outer
+                            .w(px(w_px))
+                            .mr(px(mr_px))
+                            .rounded(px(12.0))
+                            .bg(rgb(palette::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(palette::BORDER_PANEL))
+                            .child(inner_stack.opacity(content_opacity))
+                    }
+                },
+            )
     }
 
     /// Persistent bottom floating `DAC Output Gain` dock bar (`40px` tall, `10px` radius,
@@ -3776,6 +4098,7 @@ impl MoondropAppView {
                                                 s.bg(rgb(palette::BG_HOVER))
                                                     .text_color(rgb(palette::TEXT_PRIMARY))
                                             })
+                                            .active(|s| s.bg(rgb(palette::BG_PANEL)))
                                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                                 this.apply_global_gain(target_db, window, cx);
                                             }))
@@ -3926,10 +4249,7 @@ impl Render for MoondropAppView {
                             .flex()
                             .flex_row()
                             .items_stretch()
-                            .gap(px(8.0))
-                            .when(!self.sidebar_collapsed, |row| {
-                                row.child(self.render_floating_sidebar(cx))
-                            })
+                            .child(self.render_floating_sidebar(cx))
                             .child(
                                 // Right floating main content panel (`12px` radius, `#121316`, `1px #1e2026`)
                                 div()
@@ -4100,6 +4420,7 @@ fn render_window_caption_button(
 fn render_sidebar_nav_item(
     tab: NavTab,
     is_active: bool,
+    own_surface_highlight: bool,
     shortcut_hint: Option<&'static str>,
     s: &'static Strings,
     cx: &mut Context<MoondropAppView>,
@@ -4110,28 +4431,31 @@ fn render_sidebar_nav_item(
         palette::TEXT_SECONDARY
     };
 
-    div()
+    let row = div()
         .id(SharedString::from(format!("nav-tab-{:?}", tab)))
+        .relative()
         .w_full()
-        .h(px(34.0))
+        .h(px(motion::NAV_ITEM_HEIGHT_PX))
         .px(px(10.0))
         .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(0x00000000))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .when(is_active, |el| {
-            el.bg(rgb(palette::BG_NAV_ACTIVE))
-                .text_color(rgb(palette::ACCENT))
+        .text_color(if is_active {
+            rgb(palette::ACCENT)
+        } else {
+            rgb(palette::TEXT_SECONDARY)
         })
         .when(!is_active, |el| {
-            el.bg(rgba(0x00000000))
-                .text_color(rgb(palette::TEXT_SECONDARY))
-                .hover(|s| {
-                    s.bg(rgb(palette::BG_TILE))
-                        .text_color(rgb(palette::TEXT_PRIMARY))
-                })
+            el.hover(|s| {
+                s.bg(rgb(palette::BG_TILE))
+                    .text_color(rgb(palette::TEXT_PRIMARY))
+            })
+            .active(|s| s.bg(rgb(palette::BG_HOVER)))
         })
         .on_click(cx.listener(move |this, _ev, window, cx| {
             this.switch_to_tab(tab, window, cx);
@@ -4173,7 +4497,31 @@ fn render_sidebar_nav_item(
                     })
                     .child(hint),
             )
-        })
+        });
+
+    if own_surface_highlight {
+        let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
+        row.with_spring(
+            SharedString::from(format!("nav-own-spring-{:?}", tab)),
+            SpringAnimation::new(motion::SPRING_SNAP).to(active_target),
+            |el, emphasis| {
+                let t = emphasis.clamp(0.0, 1.0);
+                let bg = motion::lerp_rgb_alpha(
+                    palette::BG_PANEL,
+                    0x00,
+                    palette::BG_NAV_ACTIVE,
+                    0xFF,
+                    t,
+                );
+                let border =
+                    motion::lerp_rgb_alpha(palette::BG_PANEL, 0x00, palette::ACCENT, 0x59, t);
+                el.bg(bg).border_color(border)
+            },
+        )
+        .into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 fn render_sidebar_web_hub_button(

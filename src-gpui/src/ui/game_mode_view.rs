@@ -5,7 +5,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, SpringAnimation,
     StatefulInteractiveElement as _, Styled, Window,
 };
 
@@ -264,7 +264,8 @@ pub fn render_game_mode_view(
                     // 2. Add / Map Game form + Running .exe picker
                     div()
                         .flex_1()
-                        .min_w(px(420.0))
+                        .min_w(px(360.0))
+                        .overflow_hidden()
                         .p(px(16.0))
                         .rounded(px(10.0))
                         .bg(rgb(palette::BG_TILE))
@@ -275,12 +276,15 @@ pub fn render_game_mode_view(
                         .gap(px(12.0))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .justify_between()
-                                .gap(px(12.0))
+                                .gap(px(10.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
@@ -299,18 +303,20 @@ pub fn render_game_mode_view(
                                         ),
                                 )
                                 .child(
-                                    Button::new("toggle-running-exe-picker")
-                                        .secondary()
-                                        .small()
-                                        .loading(picker_loading)
-                                        .label(if picker_open {
-                                            s.game_hide_running
-                                        } else {
-                                            s.game_show_running
-                                        })
-                                        .on_click(cx.listener(|this, _ev, window, cx| {
-                                            this.toggle_running_exe_picker(window, cx);
-                                        })),
+                                    div().flex_shrink_0().child(
+                                        Button::new("toggle-running-exe-picker")
+                                            .secondary()
+                                            .small()
+                                            .loading(picker_loading)
+                                            .label(if picker_open {
+                                                s.game_hide_running
+                                            } else {
+                                                s.game_show_running
+                                            })
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.toggle_running_exe_picker(window, cx);
+                                            })),
+                                    ),
                                 ),
                         )
                         .child(
@@ -377,6 +383,7 @@ pub fn render_game_mode_view(
                                                     s.bg(rgb(palette::BG_HOVER))
                                                         .border_color(rgb(palette::ACCENT))
                                                 })
+                                                .active(|s| s.bg(rgb(palette::BG_PANEL)))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
@@ -514,22 +521,21 @@ pub fn render_game_mode_view(
                                         })),
                                 ),
                         )
-                        .when(picker_open, |card| {
-                            card.child(render_running_exe_picker(
-                                &filtered_running,
-                                view.running_exes.len(),
-                                picker_loading,
-                                view.game_picker_open_gen,
-                                s,
-                                cx,
-                            ))
-                        }),
+                        .child(render_running_exe_picker(
+                            picker_open,
+                            &filtered_running,
+                            view.running_exes.len(),
+                            picker_loading,
+                            s,
+                            cx,
+                        )),
                 )
                 .child(
                     // 3. Searchable rules list card
                     div()
                         .flex_1()
-                        .min_w(px(360.0))
+                        .min_w(px(320.0))
+                        .overflow_hidden()
                         .p(px(16.0))
                         .rounded(px(10.0))
                         .bg(rgb(palette::BG_TILE))
@@ -607,12 +613,13 @@ pub fn render_game_mode_view(
                                     list.child(
                                         div()
                                             .w_full()
+                                            .px(px(16.0))
                                             .py(px(22.0))
                                             .rounded(px(8.0))
                                             .bg(rgb(palette::BG_PANEL))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
+                                            .border_1()
+                                            .border_color(rgb(palette::BORDER_PANEL))
+                                            .text_center()
                                             .text_size(px(12.0))
                                             .text_color(rgb(palette::TEXT_MUTED))
                                             .child(if total_rules == 0 {
@@ -624,12 +631,21 @@ pub fn render_game_mode_view(
                                 })
                                 .children(filtered_rules.into_iter().enumerate().map(
                                     |(idx, rule)| {
+                                        let is_newly_added = view.game_rule_add_gen > 0
+                                            && view
+                                                .last_added_game_rule_exe
+                                                .as_deref()
+                                                .is_some_and(|e| {
+                                                    e.eq_ignore_ascii_case(&rule.exe_name)
+                                                });
                                         render_game_rule_row(
                                             idx,
                                             rule,
                                             &view.official_presets,
                                             &view.saved_presets,
                                             status.detected_exe.as_deref(),
+                                            is_newly_added,
+                                            view.game_rule_add_gen,
                                             s,
                                             cx,
                                         )
@@ -710,17 +726,16 @@ fn render_active_game_pill(
 }
 
 fn render_running_exe_picker(
+    open: bool,
     exes: &[String],
     total_count: usize,
     loading: bool,
-    open_gen: u64,
     s: &'static crate::i18n::Strings,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
-    div()
-        .relative()
+    let target = if open { 1.0_f32 } else { 0.0_f32 };
+    let inner = div()
         .w_full()
-        .mt(px(4.0))
         .p(px(12.0))
         .rounded(px(8.0))
         .bg(rgb(palette::BG_PANEL))
@@ -729,11 +744,6 @@ fn render_running_exe_picker(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .with_animation(
-            ("running-exe-picker-enter", open_gen),
-            motion::enter_animation(motion::DURATION_PANEL),
-            |el, t| el.opacity(t).top(px(-motion::SLIDE_PANEL_PX * (1.0 - t))),
-        )
         .child(
             div()
                 .flex()
@@ -808,20 +818,40 @@ fn render_running_exe_picker(
                                 .border_color(rgb(palette::ACCENT))
                                 .text_color(rgb(palette::ACCENT))
                         })
+                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.select_running_exe(&exe_click, window, cx);
                         }))
                         .child(exe.clone())
                 })),
-        )
+        );
+
+    div().w_full().overflow_hidden().with_spring(
+        "running-exe-picker-expander",
+        SpringAnimation::new(motion::SPRING_SIDEBAR).to(target),
+        move |outer, progress| {
+            let (max_h_px, mt_px, content_opacity) = motion::expander_metrics(progress, 196.0, 4.0);
+            if max_h_px <= 0.5 {
+                outer.h(px(0.0)).mt(px(0.0))
+            } else {
+                outer
+                    .max_h(px(max_h_px))
+                    .mt(px(mt_px))
+                    .child(inner.opacity(content_opacity))
+            }
+        },
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_game_rule_row(
     idx: usize,
     rule: GameRule,
     official_presets: &[SavedPreset],
     saved_presets: &[SavedPreset],
     active_detected_exe: Option<&str>,
+    is_newly_added: bool,
+    add_gen: u64,
     s: &'static crate::i18n::Strings,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
@@ -842,6 +872,7 @@ fn render_game_rule_row(
         &rule.display_name,
     );
 
+    let exe_spring_key = rule.exe_name.clone();
     let exe_for_toggle = rule.exe_name.clone();
     let display_for_toggle = rule.display_name.clone();
     let preset_for_toggle = rule.preset_index;
@@ -853,24 +884,15 @@ fn render_game_rule_row(
     let saved_for_edit = rule.saved_preset_id.clone();
 
     let exe_for_delete = rule.exe_name.clone();
+    let enabled_target = if rule.enabled { 1.0_f32 } else { 0.0_f32 };
 
-    div()
+    let row = div()
         .id(SharedString::from(format!("game-rule-row-{idx}")))
         .w_full()
         .px(px(12.0))
         .py(px(9.0))
         .rounded(px(8.0))
-        .bg(if is_detected {
-            rgba(0x34d39916)
-        } else {
-            rgb(palette::BG_PANEL)
-        })
         .border_1()
-        .border_color(if is_detected {
-            rgba(0x34d39966)
-        } else {
-            rgb(palette::BORDER_PANEL)
-        })
         .flex()
         .items_center()
         .justify_between()
@@ -1007,6 +1029,46 @@ fn render_game_rule_row(
                         })),
                 ),
         )
+        .with_spring(
+            SharedString::from(format!("game-rule-enabled-{exe_spring_key}")),
+            SpringAnimation::new(motion::SPRING_SNAP).to(enabled_target),
+            move |card, emphasis| {
+                let t = emphasis.clamp(0.0, 1.0);
+                if is_detected {
+                    card.bg(rgba(0x34d39916))
+                        .border_color(rgba(0x34d39966))
+                        .opacity(motion::lerp_f32(0.75, 1.0, t))
+                } else {
+                    let bg =
+                        motion::lerp_rgb_alpha(palette::BG_APP, 0xFF, palette::BG_PANEL, 0xFF, t);
+                    let border = motion::lerp_rgb_alpha(
+                        palette::BORDER_SUBTLE,
+                        0xFF,
+                        palette::BORDER_PANEL,
+                        0xFF,
+                        t,
+                    );
+                    card.bg(bg)
+                        .border_color(border)
+                        .opacity(motion::lerp_f32(0.72, 1.0, t))
+                }
+            },
+        );
+
+    if is_newly_added {
+        div()
+            .relative()
+            .w_full()
+            .child(row)
+            .with_animation(
+                ("game-rule-added-enter", add_gen),
+                motion::enter_animation(motion::DURATION_PANEL),
+                |el, t| el.opacity(t).top(px(motion::SLIDE_PANEL_PX * (1.0 - t))),
+            )
+            .into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 #[cfg(test)]

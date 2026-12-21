@@ -3,8 +3,8 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
-    canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, AnyElement, Bounds,
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, Bounds, Context,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled, Window,
 };
 
@@ -13,7 +13,10 @@ use crate::icon::{IconGlyph, IconShape, RgbaImage};
 use crate::saved_presets::{DefaultTab, GAME_POLL_INTERVAL_OPTIONS};
 
 use super::presets_view::format_vid_pid;
-use super::{nav_tab_for_default, palette, MoondropAppView};
+use super::{
+    nav_tab_for_default, palette, render_sliding_segmented_control, MoondropAppView,
+    SegmentedOption, SegmentedTone,
+};
 
 /// Maximum character count allowed in the custom tray icon badge text.
 pub const MAX_BADGE_TEXT_LEN: usize = 3;
@@ -127,59 +130,6 @@ fn setting_row(
         .child(div().flex_shrink_0().child(control))
 }
 
-fn segmented_track(segments: Vec<AnyElement>) -> impl IntoElement {
-    div()
-        .p(px(2.5))
-        .rounded(px(8.0))
-        .bg(rgb(palette::BG_APP))
-        .border_1()
-        .border_color(rgb(palette::BORDER))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(2.0))
-        .children(segments)
-}
-
-fn segment_chip(
-    id: SharedString,
-    label: impl Into<SharedString>,
-    selected: bool,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .px(px(11.0))
-        .py(px(5.0))
-        .rounded(px(5.5))
-        .cursor_pointer()
-        .border_1()
-        .whitespace_nowrap()
-        .text_size(px(11.5))
-        .font_weight(if selected {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .when(selected, |el| {
-            el.bg(rgba(palette::ACCENT_SOFT))
-                .border_color(rgba(palette::ACCENT_BORDER_STRONG))
-                .text_color(rgb(palette::ACCENT))
-        })
-        .when(!selected, |el| {
-            el.bg(rgba(0x00000000))
-                .border_color(rgba(0x00000000))
-                .text_color(rgb(palette::TEXT_SECONDARY))
-                .hover(|s| {
-                    s.bg(rgb(palette::BG_TILE))
-                        .text_color(rgb(palette::TEXT_PRIMARY))
-                })
-        })
-        .on_click(on_click)
-        .child(label.into())
-        .into_any_element()
-}
-
 fn about_meta_row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
     div()
         .w_full()
@@ -246,50 +196,102 @@ pub fn render_settings_view(
         "35D8:011B".to_string()
     };
 
-    // Segmented controls
-    let lang_segments: Vec<AnyElement> = Language::ALL
+    // Unified interruptible sliding segmented controls
+    let lang_selected_ix = Language::ALL
+        .iter()
+        .position(|&l| l == active_lang)
+        .unwrap_or(0);
+    let lang_options: Vec<SegmentedOption> = Language::ALL
         .into_iter()
-        .map(|lang| {
-            let selected = lang == active_lang;
-            segment_chip(
-                SharedString::from(format!("settings-lang-{}", lang.code())),
-                lang.native_name(),
-                selected,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.set_language(lang, window, cx);
-                }),
-            )
+        .map(|lang| SegmentedOption {
+            id: SharedString::from(format!("settings-lang-{}", lang.code())),
+            label: SharedString::from(lang.native_name()),
+            disabled: false,
+            on_click: Box::new(cx.listener(move |this, _ev, window, cx| {
+                this.set_language(lang, window, cx);
+            })),
         })
         .collect();
 
-    let default_tab_segments: Vec<AnyElement> = DefaultTab::ALL
+    let default_tab_selected_ix = DefaultTab::ALL
+        .iter()
+        .position(|&t| t == default_tab)
+        .unwrap_or(0);
+    let default_tab_options: Vec<SegmentedOption> = DefaultTab::ALL
         .into_iter()
         .map(|tab| {
-            let selected = tab == default_tab;
             let label = nav_tab_for_default(tab).localized_label(s);
-            segment_chip(
-                SharedString::from(format!("settings-default-tab-{:?}", tab)),
-                label,
-                selected,
-                cx.listener(move |this, _ev, _window, cx| {
+            SegmentedOption {
+                id: SharedString::from(format!("settings-default-tab-{:?}", tab)),
+                label: SharedString::from(label),
+                disabled: false,
+                on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
                     this.set_default_tab(tab, cx);
-                }),
-            )
+                })),
+            }
         })
         .collect();
 
-    let poll_interval_segments: Vec<AnyElement> = GAME_POLL_INTERVAL_OPTIONS
+    let poll_selected_ix = GAME_POLL_INTERVAL_OPTIONS
+        .iter()
+        .position(|&secs| secs == poll_interval)
+        .unwrap_or(0);
+    let poll_interval_options: Vec<SegmentedOption> = GAME_POLL_INTERVAL_OPTIONS
         .into_iter()
-        .map(|secs| {
-            let selected = secs == poll_interval;
-            segment_chip(
-                SharedString::from(format!("settings-poll-{secs}s")),
-                format!("{secs}s"),
-                selected,
-                cx.listener(move |this, _ev, _window, cx| {
-                    this.set_game_poll_interval_secs(secs, cx);
-                }),
-            )
+        .map(|secs| SegmentedOption {
+            id: SharedString::from(format!("settings-poll-{secs}s")),
+            label: SharedString::from(format!("{secs}s")),
+            disabled: false,
+            on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                this.set_game_poll_interval_secs(secs, cx);
+            })),
+        })
+        .collect();
+
+    let shape_selected_ix = SHAPE_OPTIONS
+        .iter()
+        .position(|(sh, _)| *sh == spec.shape)
+        .unwrap_or(0);
+    let shape_options: Vec<SegmentedOption> = SHAPE_OPTIONS
+        .into_iter()
+        .map(|(shape, id_key)| {
+            let label = match shape {
+                IconShape::Circle => s.shape_circle,
+                IconShape::Squircle => s.shape_squircle,
+                IconShape::None => s.shape_clear,
+            };
+            SegmentedOption {
+                id: SharedString::from(format!("icon-shape-{id_key}")),
+                label: SharedString::from(label),
+                disabled: false,
+                on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                    this.set_icon_shape(shape, cx);
+                })),
+            }
+        })
+        .collect();
+
+    let glyph_selected_ix = GLYPH_OPTIONS
+        .iter()
+        .position(|(g, _)| *g == spec.glyph)
+        .unwrap_or(0);
+    let glyph_options: Vec<SegmentedOption> = GLYPH_OPTIONS
+        .into_iter()
+        .map(|(glyph, id_key)| {
+            let label = match glyph {
+                IconGlyph::Headphone => s.glyph_iem,
+                IconGlyph::Bolt => s.glyph_bolt,
+                IconGlyph::Wave => s.glyph_eq,
+                IconGlyph::Text => s.glyph_text,
+            };
+            SegmentedOption {
+                id: SharedString::from(format!("icon-glyph-{id_key}")),
+                label: SharedString::from(label),
+                disabled: false,
+                on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                    this.set_icon_glyph(glyph, cx);
+                })),
+            }
         })
         .collect();
 
@@ -317,7 +319,14 @@ pub fn render_settings_view(
             .child(setting_row(
                 s.settings_lang_title,
                 s.settings_lang_desc,
-                segmented_track(lang_segments),
+                render_sliding_segmented_control(
+                    "settings-lang-seg",
+                    Some(lang_selected_ix),
+                    74.0,
+                    false,
+                    SegmentedTone::Cyan,
+                    lang_options,
+                ),
             ))
             .child(setting_row(
                 s.settings_animations_title,
@@ -362,7 +371,14 @@ pub fn render_settings_view(
                 .child(setting_row(
                     s.settings_default_page_title,
                     s.settings_default_page_desc,
-                    segmented_track(default_tab_segments),
+                    render_sliding_segmented_control(
+                        "settings-default-tab-seg",
+                        Some(default_tab_selected_ix),
+                        86.0,
+                        false,
+                        SegmentedTone::Cyan,
+                        default_tab_options,
+                    ),
                 )),
         )
         // 3. Audio & Auto Game Card
@@ -380,7 +396,14 @@ pub fn render_settings_view(
                 .child(setting_row(
                     s.settings_game_interval_title,
                     s.settings_game_interval_desc,
-                    segmented_track(poll_interval_segments),
+                    render_sliding_segmented_control(
+                        "settings-poll-seg",
+                        Some(poll_selected_ix),
+                        48.0,
+                        false,
+                        SegmentedTone::Cyan,
+                        poll_interval_options,
+                    ),
                 ))
                 .child(setting_row(
                     s.settings_game_toast_title,
@@ -559,7 +582,7 @@ pub fn render_settings_view(
                                 .flex_col()
                                 .gap(px(14.0))
                                 .child(
-                                    // Shape selector
+                                    // Shape sliding segmented control
                                     div()
                                         .flex()
                                         .flex_col()
@@ -571,34 +594,17 @@ pub fn render_settings_view(
                                                 .text_color(rgb(palette::TEXT_SECONDARY))
                                                 .child(s.settings_badge_shape),
                                         )
-                                        .child(div().flex().items_center().gap(px(8.0)).children(
-                                            SHAPE_OPTIONS.into_iter().map(|(shape, id_key)| {
-                                                let active = spec.shape == shape;
-                                                let label = match shape {
-                                                    IconShape::Circle => s.shape_circle,
-                                                    IconShape::Squircle => s.shape_squircle,
-                                                    IconShape::None => s.shape_clear,
-                                                };
-                                                let btn = Button::new(SharedString::from(format!(
-                                                    "icon-shape-{id_key}"
-                                                )))
-                                                .small()
-                                                .label(label)
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _window, cx| {
-                                                        this.set_icon_shape(shape, cx);
-                                                    },
-                                                ));
-                                                if active {
-                                                    btn.primary()
-                                                } else {
-                                                    btn.secondary()
-                                                }
-                                            }),
+                                        .child(render_sliding_segmented_control(
+                                            "settings-icon-shape-seg",
+                                            Some(shape_selected_ix),
+                                            76.0,
+                                            false,
+                                            SegmentedTone::Cyan,
+                                            shape_options,
                                         )),
                                 )
                                 .child(
-                                    // Glyph selector
+                                    // Glyph sliding segmented control
                                     div()
                                         .flex()
                                         .flex_col()
@@ -610,31 +616,13 @@ pub fn render_settings_view(
                                                 .text_color(rgb(palette::TEXT_SECONDARY))
                                                 .child(s.settings_fg_glyph),
                                         )
-                                        .child(div().flex().items_center().gap(px(8.0)).children(
-                                            GLYPH_OPTIONS.into_iter().map(|(glyph, id_key)| {
-                                                let active = spec.glyph == glyph;
-                                                let label = match glyph {
-                                                    IconGlyph::Headphone => s.glyph_iem,
-                                                    IconGlyph::Bolt => s.glyph_bolt,
-                                                    IconGlyph::Wave => s.glyph_eq,
-                                                    IconGlyph::Text => s.glyph_text,
-                                                };
-                                                let btn = Button::new(SharedString::from(format!(
-                                                    "icon-glyph-{id_key}"
-                                                )))
-                                                .small()
-                                                .label(label)
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _window, cx| {
-                                                        this.set_icon_glyph(glyph, cx);
-                                                    },
-                                                ));
-                                                if active {
-                                                    btn.primary()
-                                                } else {
-                                                    btn.secondary()
-                                                }
-                                            }),
+                                        .child(render_sliding_segmented_control(
+                                            "settings-icon-glyph-seg",
+                                            Some(glyph_selected_ix),
+                                            60.0,
+                                            false,
+                                            SegmentedTone::Cyan,
+                                            glyph_options,
                                         )),
                                 )
                                 .child(

@@ -3,13 +3,17 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
-    IntoElement, ParentElement as _, SharedString, Styled, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::community::{CommunityPresetItem, CommunitySort, CommunitySource};
 
 use super::game_icons::{game_icon_for_preset, render_game_icon};
-use super::{motion, palette, MoondropAppView};
+use super::{
+    motion, palette, render_sliding_segmented_control, MoondropAppView, SegmentedOption,
+    SegmentedTone,
+};
 
 pub const COMMUNITY_PAGE_SIZE: u32 = 12;
 
@@ -135,73 +139,95 @@ pub fn render_community_view(
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .children(CommunitySource::ALL.into_iter().map(|src| {
-                                    let is_active = src == source;
+                        .child({
+                            let src_selected_ix = CommunitySource::ALL
+                                .iter()
+                                .position(|&s_opt| s_opt == source)
+                                .unwrap_or(0);
+                            let src_options: Vec<SegmentedOption> = CommunitySource::ALL
+                                .into_iter()
+                                .map(|src| {
                                     let src_label = match src {
                                         CommunitySource::UserShared => s.community_src_shared,
                                         CommunitySource::Official => s.community_src_official,
                                     };
-                                    let btn = Button::new(SharedString::from(format!(
-                                        "community-src-{:?}",
-                                        src
-                                    )))
-                                    .small()
-                                    .disabled(loading)
-                                    .label(src_label)
-                                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                                        this.set_community_source(src, window, cx);
-                                    }));
-                                    if is_active {
-                                        btn.primary()
-                                    } else {
-                                        btn.secondary()
+                                    SegmentedOption {
+                                        id: SharedString::from(format!("community-src-{:?}", src)),
+                                        label: SharedString::from(src_label),
+                                        disabled: loading,
+                                        on_click: Box::new(cx.listener(
+                                            move |this, _ev, window, cx| {
+                                                this.set_community_source(src, window, cx);
+                                            },
+                                        )),
                                     }
-                                }))
+                                })
+                                .collect();
+
+                            let sort_selected_ix = CommunitySort::ALL
+                                .iter()
+                                .position(|&s_opt| s_opt == sort)
+                                .unwrap_or(0);
+                            let sort_options: Vec<SegmentedOption> = CommunitySort::ALL
+                                .into_iter()
+                                .map(|sort_opt| {
+                                    let sort_label = match sort_opt {
+                                        CommunitySort::Download => s.community_sort_downloads,
+                                        CommunitySort::Like => s.community_sort_likes,
+                                        CommunitySort::Favorite => s.community_sort_favorites,
+                                    };
+                                    SegmentedOption {
+                                        id: SharedString::from(format!(
+                                            "community-sort-{:?}",
+                                            sort_opt
+                                        )),
+                                        label: SharedString::from(sort_label),
+                                        disabled: loading,
+                                        on_click: Box::new(cx.listener(
+                                            move |this, _ev, window, cx| {
+                                                this.set_community_sort(sort_opt, window, cx);
+                                            },
+                                        )),
+                                    }
+                                })
+                                .collect();
+
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(render_sliding_segmented_control(
+                                    "community-src-seg",
+                                    Some(src_selected_ix),
+                                    128.0,
+                                    false,
+                                    SegmentedTone::Cyan,
+                                    src_options,
+                                ))
                                 .when(matches!(source, CommunitySource::UserShared), |row| {
                                     row.child(
                                         div()
-                                            .pl(px(6.0))
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(palette::TEXT_MUTED))
-                                            .child(s.community_sort_label),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(palette::TEXT_MUTED))
+                                                    .child(s.community_sort_label),
+                                            )
+                                            .child(render_sliding_segmented_control(
+                                                "community-sort-seg",
+                                                Some(sort_selected_ix),
+                                                78.0,
+                                                true,
+                                                SegmentedTone::Cyan,
+                                                sort_options,
+                                            )),
                                     )
-                                    .children(
-                                        CommunitySort::ALL.into_iter().map(|sort_opt| {
-                                            let is_active = sort_opt == sort;
-                                            let sort_label = match sort_opt {
-                                                CommunitySort::Download => {
-                                                    s.community_sort_downloads
-                                                }
-                                                CommunitySort::Like => s.community_sort_likes,
-                                                CommunitySort::Favorite => {
-                                                    s.community_sort_favorites
-                                                }
-                                            };
-                                            let btn = Button::new(SharedString::from(format!(
-                                                "community-sort-{:?}",
-                                                sort_opt
-                                            )))
-                                            .xsmall()
-                                            .disabled(loading)
-                                            .label(sort_label)
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                                this.set_community_sort(sort_opt, window, cx);
-                                            }));
-                                            if is_active {
-                                                btn.primary()
-                                            } else {
-                                                btn.secondary()
-                                            }
-                                        }),
-                                    )
-                                }),
-                        )
+                                })
+                        })
                         .child(
                             div()
                                 .flex()
@@ -381,7 +407,8 @@ fn render_preset_cards(
             };
             let game_icon = game_icon_for_preset(&item.uuid, &item.title);
 
-            div()
+            let card = div()
+                .id(SharedString::from(format!("comm-card-{}", item.uuid)))
                 .relative()
                 .w_full()
                 .p(px(14.0))
@@ -389,19 +416,16 @@ fn render_preset_cards(
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
                 .border_color(rgb(palette::BORDER))
+                .hover(|st| {
+                    st.bg(rgb(palette::BG_HOVER))
+                        .border_color(rgba(palette::ACCENT_BORDER))
+                })
+                .active(|st| st.bg(rgb(palette::BG_PANEL)))
                 .overflow_hidden()
                 .flex()
                 .items_start()
                 .justify_between()
                 .gap(px(14.0))
-                .with_animation(
-                    (
-                        "comm-card-enter",
-                        page_gen.wrapping_mul(64).wrapping_add(idx as u64),
-                    ),
-                    motion::staggered_enter_animation(motion::DURATION_PANEL, idx, 22, 6),
-                    |card, t| card.opacity(t).top(px(8.0 * (1.0 - t))),
-                )
                 .when_some(game_icon, |card, icon| {
                     card.child(render_game_icon(icon, 40.0, 9.0, 0xffffff22))
                 })
@@ -576,7 +600,21 @@ fn render_preset_cards(
                                     );
                                 })),
                         ),
+                );
+
+            if page_gen > 0 {
+                card.with_animation(
+                    (
+                        "comm-card-enter",
+                        page_gen.wrapping_mul(64).wrapping_add(idx as u64),
+                    ),
+                    motion::staggered_enter_animation(motion::DURATION_PANEL, idx, 22, 6),
+                    |el, t| el.opacity(t).top(px(motion::SLIDE_PANEL_PX * (1.0 - t))),
                 )
+                .into_any_element()
+            } else {
+                card.into_any_element()
+            }
         }))
         .into_any_element()
 }

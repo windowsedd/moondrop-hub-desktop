@@ -34,6 +34,28 @@ pub const SLIDE_POPOVER_PX: f32 = 10.0;
 /// Subtle drop-in distance (px) for status confirmations and expandable panels.
 pub const SLIDE_PANEL_PX: f32 = 6.0;
 
+/// Subtle micro-slide distance (px) for top summary stat card value updates.
+pub const SLIDE_STAT_PX: f32 = 4.0;
+
+/// Floating left sidebar expanded width (px).
+pub const SIDEBAR_WIDTH_PX: f32 = 204.0;
+
+/// Horizontal gutter (px) between the floating left sidebar and main content panel.
+pub const SIDEBAR_GAP_PX: f32 = 8.0;
+
+/// Primary sidebar navigation item height (px).
+pub const NAV_ITEM_HEIGHT_PX: f32 = 34.0;
+
+/// Vertical gap (px) between consecutive primary sidebar navigation items.
+pub const NAV_ITEM_GAP_PX: f32 = 2.0;
+
+/// Vertical stride (px) between consecutive primary sidebar navigation items.
+pub const NAV_ITEM_STRIDE_PX: f32 = NAV_ITEM_HEIGHT_PX + NAV_ITEM_GAP_PX;
+
+/// Critically damped spring (ζ ≈ 1.0, bounce = 0) for collapsible sidebar & expandable drawers.
+/// Interruptible: reversing mid-flight preserves velocity and turns smoothly without snapping.
+pub const SPRING_SIDEBAR: SpringConfig = SpringConfig::new(340.0, 36.88, 1.0);
+
 /// Critically damped spring (ζ ≈ 1.0, bounce = 0) for on-screen sliding indicators.
 /// Interruptible: redirecting mid-flight preserves velocity without restarting.
 pub const SPRING_INDICATOR: SpringConfig = SpringConfig::new(380.0, 39.0, 1.0);
@@ -181,6 +203,186 @@ pub fn lerp_curve_db(from: &[f32], to: &[f32], t: f32) -> Vec<f32> {
         .zip(to.iter())
         .map(|(&a, &b)| a + (b - a) * f)
         .collect()
+}
+
+/// Linearly interpolates an array of parametric EQ band gains in lockstep with curve morphing.
+/// Non-finite inputs fall back safely to the target value; `t` is clamped to `[0.0, 1.0]`.
+pub fn lerp_fader_gains<const N: usize>(from: &[f32; N], to: &[f32; N], t: f32) -> [f32; N] {
+    let f = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut out = *to;
+    for i in 0..N {
+        out[i] = lerp_f32(from[i], to[i], f);
+    }
+    out
+}
+
+/// Returns `1.0` immediately when `reduce_motion` is enabled or `t` is non-finite,
+/// otherwise returns `t.clamp(0.0, 1.0)`.
+pub fn effective_motion_progress(t: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || !t.is_finite() {
+        1.0
+    } else {
+        t.clamp(0.0, 1.0)
+    }
+}
+
+/// Smoothstep helper `3u² - 2u³` for `u ∈ [0, 1]`.
+fn smoothstep(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Computes `(width_px, margin_right_px, content_opacity)` for the collapsible floating sidebar
+/// given spring progress `progress ∈ [0.0, 1.0]` (`0.0` = collapsed, `1.0` = expanded).
+///
+/// Uses a split opacity ramp (`[0.45, 1.0] -> [0.0, 1.0]`) so inner labels fade out swiftly
+/// during the first half of collapse and fade back in cleanly during the second half of expand,
+/// preventing inner text from ever visibly squishing.
+pub fn sidebar_layout_metrics(progress: f32) -> (f32, f32, f32) {
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if p <= 0.002 {
+        return (0.0, 0.0, 0.0);
+    }
+    let width_px = SIDEBAR_WIDTH_PX * p;
+    let margin_right_px = SIDEBAR_GAP_PX * p;
+    let opacity_raw = ((p - 0.45) / 0.55).clamp(0.0, 1.0);
+    let content_opacity = smoothstep(opacity_raw);
+    (width_px, margin_right_px, content_opacity)
+}
+
+/// Returns the vertical offset (px) for the interruptible sliding primary nav indicator.
+pub fn nav_indicator_top_px(index: usize) -> f32 {
+    (index as f32) * NAV_ITEM_STRIDE_PX
+}
+
+/// Concentric geometry specification for equal-width sliding segmented controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentedGeometry {
+    pub track_width_px: f32,
+    pub track_height_px: f32,
+    pub slot_width_px: f32,
+    pub capsule_height_px: f32,
+    pub pad_px: f32,
+    pub outer_radius_px: f32,
+    pub inner_radius_px: f32,
+}
+
+impl SegmentedGeometry {
+    /// Builds concentric track + capsule metrics for `count` equal-width slots.
+    pub fn new(count: usize, slot_width_px: f32, compact: bool) -> Self {
+        let safe_count = count.max(1);
+        let safe_slot = if slot_width_px.is_finite() {
+            slot_width_px.max(24.0)
+        } else {
+            64.0
+        };
+        let (pad_px, track_height_px, outer_radius_px) = if compact {
+            (2.0_f32, 26.0_f32, 7.0_f32)
+        } else {
+            (2.5_f32, 30.0_f32, 8.0_f32)
+        };
+        let inner_radius_px = (outer_radius_px - pad_px).max(2.0);
+        let capsule_height_px = (track_height_px - pad_px * 2.0).max(16.0);
+        let track_width_px = (safe_count as f32) * safe_slot + pad_px * 2.0;
+        Self {
+            track_width_px,
+            track_height_px,
+            slot_width_px: safe_slot,
+            capsule_height_px,
+            pad_px,
+            outer_radius_px,
+            inner_radius_px,
+        }
+    }
+
+    /// Computes the sliding capsule's `left` offset (px) for `selected_index`.
+    pub fn capsule_left_px(&self, selected_index: usize, count: usize) -> f32 {
+        segmented_capsule_offset_px(selected_index, count, self.slot_width_px, self.pad_px)
+    }
+}
+
+/// Computes the horizontal `left` offset (px) for a sliding segmented capsule with equal-width slots.
+pub fn segmented_capsule_offset_px(
+    selected_index: usize,
+    count: usize,
+    slot_width_px: f32,
+    pad_px: f32,
+) -> f32 {
+    let safe_pad = if pad_px.is_finite() && pad_px >= 0.0 {
+        pad_px
+    } else {
+        0.0
+    };
+    let safe_slot = if slot_width_px.is_finite() && slot_width_px > 0.0 {
+        slot_width_px
+    } else {
+        0.0
+    };
+    if count == 0 {
+        return safe_pad;
+    }
+    let idx = selected_index.min(count - 1);
+    safe_pad + (idx as f32) * safe_slot
+}
+
+/// Computes `(max_height_px, margin_top_px, content_opacity)` for an interruptible
+/// spring-driven expandable drawer (such as the Running `.exe` picker in Auto Game Mode).
+pub fn expander_metrics(
+    progress: f32,
+    max_height_px: f32,
+    max_margin_top_px: f32,
+) -> (f32, f32, f32) {
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let safe_h = if max_height_px.is_finite() && max_height_px > 0.0 {
+        max_height_px
+    } else {
+        0.0
+    };
+    let safe_mt = if max_margin_top_px.is_finite() && max_margin_top_px > 0.0 {
+        max_margin_top_px
+    } else {
+        0.0
+    };
+    if p <= 0.002 {
+        return (0.0, 0.0, 0.0);
+    }
+    let opacity_raw = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
+    (safe_h * p, safe_mt * p, smoothstep(opacity_raw))
+}
+
+/// Computes the vertical entrance slide offset (px) for the tray popover relative to its taskbar edge.
+/// When `opens_upward` is `true` (bottom taskbar), slides up from `+SLIDE_POPOVER_PX -> 0.0`.
+/// When `opens_upward` is `false` (top taskbar), slides down from `-SLIDE_POPOVER_PX -> 0.0`.
+pub fn popover_entrance_offset_px(t: f32, opens_upward: bool) -> f32 {
+    let progress = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let sign = if opens_upward { 1.0 } else { -1.0 };
+    sign * SLIDE_POPOVER_PX * (1.0 - progress)
+}
+
+/// Computes the subtle vertical rise (px) for summary stat card value updates (`4px -> 0px`).
+pub fn stat_value_slide_px(t: f32) -> f32 {
+    let progress = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    SLIDE_STAT_PX * (1.0 - progress)
 }
 
 /// Builds a subtle staggered ease-out entrance `Animation` for list cards (e.g. Community EQ).
@@ -346,8 +548,13 @@ mod tests {
 
     #[test]
     fn product_ui_springs_are_critically_damped_with_no_bounce() {
+        let (_, z_side) = SPRING_SIDEBAR.canonical();
         let (_, z_ind) = SPRING_INDICATOR.canonical();
         let (_, z_snap) = SPRING_SNAP.canonical();
+        assert!(
+            (0.95..=1.05).contains(&z_side),
+            "SPRING_SIDEBAR damping ratio {z_side} should be ~1.0"
+        );
         assert!(
             (0.95..=1.05).contains(&z_ind),
             "SPRING_INDICATOR damping ratio {z_ind} should be ~1.0"
@@ -356,6 +563,100 @@ mod tests {
             (0.95..=1.05).contains(&z_snap),
             "SPRING_SNAP damping ratio {z_snap} should be ~1.0"
         );
+    }
+
+    #[test]
+    fn sidebar_layout_metrics_split_opacity_curve_and_clamp_safely() {
+        assert_eq!(sidebar_layout_metrics(0.0), (0.0, 0.0, 0.0));
+        assert_eq!(sidebar_layout_metrics(-1.0), (0.0, 0.0, 0.0));
+        assert_eq!(sidebar_layout_metrics(f32::NAN), (0.0, 0.0, 0.0));
+
+        let (w_full, mr_full, op_full) = sidebar_layout_metrics(1.0);
+        assert!((w_full - SIDEBAR_WIDTH_PX).abs() < 1e-4);
+        assert!((mr_full - SIDEBAR_GAP_PX).abs() < 1e-4);
+        assert!((op_full - 1.0).abs() < 1e-4);
+
+        // During early collapse / late expand (progress <= 0.45), content stays fully hidden
+        // so inner text never squishes while width shrinks.
+        let (w_early, mr_early, op_early) = sidebar_layout_metrics(0.40);
+        assert!(w_early > 75.0 && w_early < 85.0);
+        assert!(mr_early > 3.0 && mr_early < 3.5);
+        assert_eq!(op_early, 0.0);
+
+        // Second half ramps opacity smoothly from 0 -> 1.
+        let (_, _, op_mid) = sidebar_layout_metrics(0.725);
+        assert!((op_mid - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn nav_indicator_top_uses_exact_row_stride() {
+        assert_eq!(nav_indicator_top_px(0), 0.0);
+        assert_eq!(nav_indicator_top_px(1), 36.0);
+        assert_eq!(nav_indicator_top_px(2), 72.0);
+        assert_eq!(nav_indicator_top_px(3), 108.0);
+    }
+
+    #[test]
+    fn segmented_geometry_and_capsule_offset_are_concentric_and_clamped() {
+        let std_geo = SegmentedGeometry::new(4, 74.0, false);
+        assert!(
+            (std_geo.inner_radius_px - (std_geo.outer_radius_px - std_geo.pad_px)).abs() < 1e-4
+        );
+        assert!((std_geo.track_width_px - (4.0 * 74.0 + 5.0)).abs() < 1e-4);
+        assert!((std_geo.capsule_left_px(0, 4) - 2.5).abs() < 1e-4);
+        assert!((std_geo.capsule_left_px(1, 4) - 76.5).abs() < 1e-4);
+        assert!((std_geo.capsule_left_px(3, 4) - 224.5).abs() < 1e-4);
+        // Out-of-bounds index clamps to last slot
+        assert!((std_geo.capsule_left_px(99, 4) - 224.5).abs() < 1e-4);
+
+        let compact_geo = SegmentedGeometry::new(2, 78.0, true);
+        assert!(
+            (compact_geo.inner_radius_px - (compact_geo.outer_radius_px - compact_geo.pad_px))
+                .abs()
+                < 1e-4
+        );
+        assert!((compact_geo.capsule_left_px(1, 2) - 80.0).abs() < 1e-4);
+
+        // Non-finite and zero-count safety
+        assert_eq!(segmented_capsule_offset_px(2, 0, 60.0, 2.5), 2.5);
+        assert_eq!(segmented_capsule_offset_px(1, 3, f32::NAN, -5.0), 0.0);
+    }
+
+    #[test]
+    fn lerp_fader_gains_interpolates_all_eight_bands_and_handles_nan() {
+        let from = [-6.0, -3.0, 0.0, 2.0, 4.0, -2.0, 6.0, 0.0];
+        let to = [0.0, 3.0, 4.0, -2.0, 0.0, 2.0, -6.0, 1.0];
+        assert_eq!(lerp_fader_gains(&from, &to, 0.0), from);
+        assert_eq!(lerp_fader_gains(&from, &to, 1.0), to);
+        assert_eq!(
+            lerp_fader_gains(&from, &to, 0.5),
+            [-3.0, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 0.5]
+        );
+        assert_eq!(lerp_fader_gains(&from, &to, f32::NAN), to);
+    }
+
+    #[test]
+    fn expander_metrics_and_popover_entrance_handle_reduce_motion_and_edges() {
+        assert_eq!(expander_metrics(0.0, 200.0, 4.0), (0.0, 0.0, 0.0));
+        assert_eq!(expander_metrics(f32::NAN, 200.0, 4.0), (0.0, 0.0, 0.0));
+        let (h, mt, op) = expander_metrics(1.0, 200.0, 4.0);
+        assert!((h - 200.0).abs() < 1e-4);
+        assert!((mt - 4.0).abs() < 1e-4);
+        assert!((op - 1.0).abs() < 1e-4);
+        let (_, _, op_low) = expander_metrics(0.25, 200.0, 4.0);
+        assert_eq!(op_low, 0.0);
+
+        assert!((popover_entrance_offset_px(0.0, true) - SLIDE_POPOVER_PX).abs() < 1e-4);
+        assert!((popover_entrance_offset_px(0.0, false) - (-SLIDE_POPOVER_PX)).abs() < 1e-4);
+        assert_eq!(popover_entrance_offset_px(1.0, true), 0.0);
+        assert_eq!(popover_entrance_offset_px(1.0, false), 0.0);
+        assert_eq!(popover_entrance_offset_px(f32::NAN, true), 0.0);
+
+        assert!((stat_value_slide_px(0.0) - SLIDE_STAT_PX).abs() < 1e-4);
+        assert_eq!(stat_value_slide_px(1.0), 0.0);
+        assert_eq!(effective_motion_progress(0.25, true), 1.0);
+        assert!((effective_motion_progress(0.25, false) - 0.25).abs() < 1e-5);
+        assert_eq!(effective_motion_progress(f32::NAN, false), 1.0);
     }
 
     #[test]

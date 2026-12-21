@@ -8,7 +8,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, AnimationExt as _,
     Bounds, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
+    ParentElement as _, PathBuilder, Pixels, Point, ScrollEvent, SharedString, SpringAnimation,
     StatefulInteractiveElement as _, Styled, Window,
 };
 
@@ -18,7 +18,10 @@ use crate::peq::{
 };
 
 use super::presets_view::format_db;
-use super::{motion, palette, MoondropAppView};
+use super::{
+    motion, palette, render_sliding_segmented_control, MoondropAppView, SegmentedOption,
+    SegmentedTone,
+};
 
 /// Number of log-spaced sample points rendered on the PEQ response curve.
 pub const PEQ_CURVE_POINTS: usize = 64;
@@ -229,6 +232,59 @@ pub(crate) fn pick_chart_band_at_position(
     best_hit.or(nearest_x).map(|(idx, _)| idx)
 }
 
+/// Strict hover hit-test for the 8 band dots on the FR graph (22px radius) so hovering blank
+/// chart background clears hover state cleanly without sticking.
+pub(crate) fn pick_hovered_chart_band(
+    bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+    view: &MoondropAppView,
+) -> Option<usize> {
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    if w <= 16.0 || h <= 16.0 {
+        return None;
+    }
+    let plot_w = (w - CHART_PAD_X * 2.0).max(1.0);
+    let plot_h = (h - CHART_PAD_Y * 2.0).max(1.0);
+    let left = bounds.origin.x.as_f32() + CHART_PAD_X;
+    let top = bounds.origin.y.as_f32() + CHART_PAD_Y;
+
+    let (min_db, max_db) = if view.peq_fr_mode {
+        (FR_PLOT_MIN_DB, FR_PLOT_MAX_DB)
+    } else {
+        (PEQ_PLOT_MIN_DB, PEQ_PLOT_MAX_DB)
+    };
+
+    let freqs = log_spaced_frequencies(PEQ_CURVE_POINTS);
+    let peq_delta = evaluate_response_curve_db(&view.peq_bands, view.peq_pre_gain_db, &freqs);
+    let primary = if view.peq_fr_mode {
+        combine_fr_with_peq_db(&view.peq_stock_fr_db, &peq_delta)
+    } else {
+        peq_delta
+    };
+
+    let px_x = pos.x.as_f32();
+    let px_y = pos.y.as_f32();
+    let mut best_hit: Option<(usize, f32)> = None;
+
+    for (idx, band) in view.peq_bands.iter().enumerate() {
+        if band.filter_type == FilterType::Disabled {
+            continue;
+        }
+        let nx = freq_to_normalized_x(band.frequency as f64);
+        let db = sample_log_curve_at(&primary, band.frequency as f64);
+        let ny = db_to_normalized_y_in_range(db, min_db, max_db);
+        let cx = left + nx * plot_w;
+        let cy = top + ny * plot_h;
+        let dist = ((px_x - cx).powi(2) + (px_y - cy).powi(2)).sqrt();
+        if dist <= 22.0 && best_hit.is_none_or(|(_, d)| dist < d) {
+            best_hit = Some((idx, dist));
+        }
+    }
+
+    best_hit.map(|(idx, _)| idx)
+}
+
 /// Converts a pointer position inside the FR chart into `(frequency_hz, gain_db)` for the dragged band.
 pub(crate) fn chart_position_to_band_params(
     bounds: Bounds<Pixels>,
@@ -399,6 +455,7 @@ struct ChartCurvesPayload {
     per_band_curves: Vec<Vec<f32>>,
     bands: [PeqBand; RAYS_PEQ_BAND_COUNT],
     selected_band: Option<usize>,
+    hovered_band: Option<usize>,
     dragging_band: Option<usize>,
     settle_band: Option<usize>,
     comparing_flat: bool,
@@ -465,6 +522,7 @@ pub fn render_peq_view(
         per_band_curves,
         bands,
         selected_band: view.peq_selected_band,
+        hovered_band: view.peq_hovered_chart_band,
         dragging_band: view.peq_dragging_chart_band,
         settle_band: view.peq_drag_settle_band,
         comparing_flat,
@@ -515,28 +573,28 @@ pub fn render_peq_view(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .text_size(px(18.0))
+                                .text_size(px(17.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette::TEXT_PRIMARY))
                                 .child(s.peq_title),
                         )
                         .child(
                             div()
-                                .px(px(8.0))
-                                .py(px(2.5))
+                                .px(px(7.5))
+                                .py(px(2.0))
                                 .rounded(px(99.0))
                                 .bg(sync_badge.2)
                                 .border_1()
                                 .border_color(sync_badge.3)
-                                .text_size(px(10.5))
+                                .text_size(px(10.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(sync_badge.1)
                                 .child(sync_badge.0),
@@ -547,75 +605,41 @@ pub fn render_peq_view(
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
-                        // One-click A/B Compare Segmented Toggle (shortcut: B / Ctrl+B)
-                        .child(
-                            div()
-                                .p(px(2.0))
-                                .rounded(px(7.0))
-                                .bg(rgb(palette::BG_TILE))
-                                .border_1()
-                                .border_color(if comparing_flat {
-                                    rgba(0xf5a52488)
-                                } else {
-                                    rgb(palette::BORDER)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .id("peq-ab-slot-a")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(if !comparing_flat {
-                                            rgb(palette::ACCENT)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if !comparing_flat {
-                                            rgb(palette::BG_APP)
-                                        } else {
-                                            rgb(palette::TEXT_MUTED)
-                                        })
-                                        .when(comparing_flat && !busy, |el| {
-                                            el.on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.toggle_peq_ab_compare(window, cx);
-                                            }))
-                                        })
-                                        .child(s.peq_slot_a),
-                                )
-                                .child(
-                                    div()
-                                        .id("peq-ab-slot-b")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(if comparing_flat {
-                                            rgb(palette::WARNING)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if comparing_flat {
-                                            rgb(palette::BG_APP)
-                                        } else {
-                                            rgb(palette::TEXT_MUTED)
-                                        })
-                                        .when(!comparing_flat && !busy, |el| {
-                                            el.on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.toggle_peq_ab_compare(window, cx);
-                                            }))
-                                        })
-                                        .child(s.peq_slot_b),
-                                ),
-                        )
+                        .gap(px(5.0))
+                        // One-click A/B Compare Sliding Segmented Toggle (shortcut: B / Ctrl+B)
+                        .child(render_sliding_segmented_control(
+                            "peq-ab-seg",
+                            Some(if comparing_flat { 1 } else { 0 }),
+                            72.0,
+                            true,
+                            if comparing_flat {
+                                SegmentedTone::Amber
+                            } else {
+                                SegmentedTone::Cyan
+                            },
+                            vec![
+                                SegmentedOption {
+                                    id: SharedString::from("peq-ab-slot-a"),
+                                    label: SharedString::from(s.peq_slot_a),
+                                    disabled: busy,
+                                    on_click: Box::new(cx.listener(|this, _ev, window, cx| {
+                                        if this.peq_ab.is_comparing_flat() {
+                                            this.toggle_peq_ab_compare(window, cx);
+                                        }
+                                    })),
+                                },
+                                SegmentedOption {
+                                    id: SharedString::from("peq-ab-slot-b"),
+                                    label: SharedString::from(s.peq_slot_b),
+                                    disabled: busy,
+                                    on_click: Box::new(cx.listener(|this, _ev, window, cx| {
+                                        if !this.peq_ab.is_comparing_flat() {
+                                            this.toggle_peq_ab_compare(window, cx);
+                                        }
+                                    })),
+                                },
+                            ],
+                        ))
                         // Subtle Undo / Redo icon buttons (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
                         .child(
                             div()
@@ -730,8 +754,8 @@ fn legend_toggle_pill(
     let soft_border = (dot_hex << 8) | 0x66;
     div()
         .id(id)
-        .px(px(9.0))
-        .py(px(3.5))
+        .px(px(7.0))
+        .py(px(3.0))
         .rounded(px(99.0))
         .cursor_pointer()
         .border_1()
@@ -747,22 +771,23 @@ fn legend_toggle_pill(
         })
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .hover(|s| s.border_color(rgb(dot_hex)))
+        .active(|s| s.bg(rgb(palette::BG_PANEL)))
         .on_click(cx.listener(move |this, _ev, _w, cx| {
             on_toggle(this, cx);
             cx.notify();
         }))
         .child(
             div()
-                .size(px(7.0))
+                .size(px(6.5))
                 .rounded(px(99.0))
                 .bg(rgb(dot_hex))
                 .opacity(if active { 1.0 } else { 0.35 }),
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {
                     rgb(palette::TEXT_PRIMARY)
@@ -788,9 +813,12 @@ fn render_response_curve_card(
     };
     let active_target_id = view.peq_target_curve_id.as_deref();
     let is_dragging = view.peq_dragging_chart_band.is_some();
+    let hovered_band = view.peq_hovered_chart_band;
     let comparing_flat = view.peq_ab.is_comparing_flat();
     let settle_gen = view.peq_drag_settle_gen;
     let has_settle = view.peq_drag_settle_band.is_some() && !is_dragging && settle_gen > 0;
+    let drag_start_gen = view.peq_drag_start_gen;
+    let hover_gen = view.peq_hover_anim_gen;
 
     let selected_info = view.peq_selected_band.and_then(|idx| {
         view.peq_bands.get(idx).map(|b| {
@@ -805,8 +833,14 @@ fn render_response_curve_card(
         })
     });
 
-    // Compute anchored live drag readout pill inside chart bounds when actively dragging a node
-    let drag_readout_pill = view.peq_dragging_chart_band.and_then(|idx| {
+    // Compute anchored live readout pill inside chart bounds when dragging OR hovering a band node
+    let active_pill_band = view.peq_dragging_chart_band.or(hovered_band);
+    let pill_anim_key = if is_dragging {
+        ("peq-pill-drag", drag_start_gen)
+    } else {
+        ("peq-pill-hover", hover_gen)
+    };
+    let drag_readout_pill = active_pill_band.and_then(|idx| {
         let band = view.peq_bands.get(idx)?;
         let bounds = view.peq_chart_bounds.get();
         let w = bounds.size.width.as_f32();
@@ -925,66 +959,34 @@ fn render_response_curve_card(
                         }),
                 )
                 .child(
-                    // Segmented Mode Switch
-                    div()
-                        .p(px(3.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(palette::BG_PANEL))
-                        .border_1()
-                        .border_color(rgb(palette::BORDER))
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .id("peq-mode-fr")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .bg(if fr_mode {
-                                    rgb(palette::ACCENT)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if fr_mode {
-                                    rgb(palette::BG_APP)
-                                } else {
-                                    rgb(palette::TEXT_MUTED)
-                                })
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    // Unified Sliding Segmented Mode Switch (`FR + EQ Lines` ↔ `PEQ Delta Only`)
+                    render_sliding_segmented_control(
+                        "peq-mode-seg",
+                        Some(if fr_mode { 0 } else { 1 }),
+                        108.0,
+                        false,
+                        SegmentedTone::Cyan,
+                        vec![
+                            SegmentedOption {
+                                id: SharedString::from("peq-mode-fr"),
+                                label: SharedString::from(s.peq_mode_fr_eq),
+                                disabled: false,
+                                on_click: Box::new(cx.listener(|this, _ev, _w, cx| {
                                     this.peq_fr_mode = true;
                                     cx.notify();
-                                }))
-                                .child(s.peq_mode_fr_eq),
-                        )
-                        .child(
-                            div()
-                                .id("peq-mode-delta")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .bg(if !fr_mode {
-                                    rgb(palette::ACCENT)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if !fr_mode {
-                                    rgb(palette::BG_APP)
-                                } else {
-                                    rgb(palette::TEXT_MUTED)
-                                })
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                })),
+                            },
+                            SegmentedOption {
+                                id: SharedString::from("peq-mode-delta"),
+                                label: SharedString::from(s.peq_mode_delta),
+                                disabled: false,
+                                on_click: Box::new(cx.listener(|this, _ev, _w, cx| {
                                     this.peq_fr_mode = false;
                                     cx.notify();
-                                }))
-                                .child(s.peq_mode_delta),
-                        ),
+                                })),
+                            },
+                        ],
+                    ),
                 ),
         )
         // Row 2: Line Toggles + Target Curve Picker
@@ -995,13 +997,13 @@ fn render_response_curve_card(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
                         .child(legend_toggle_pill(
                             "line-toggle-eq",
                             s.peq_line_equalized,
@@ -1046,44 +1048,55 @@ fn render_response_curve_card(
                         )),
                 )
                 .when(fr_mode, |bar| {
+                    let selected_target_ix = if view.peq_show_target_fr {
+                        active_target_id
+                            .and_then(|aid| view.peq_target_curves.iter().position(|c| c.id == aid))
+                    } else {
+                        None
+                    };
+                    let target_opts: Vec<SegmentedOption> = view
+                        .peq_target_curves
+                        .iter()
+                        .enumerate()
+                        .map(|(i, curve)| {
+                            let id_click = curve.id.clone();
+                            let short = match curve.id.as_str() {
+                                "vdsf_5128" => "VDSF 5128",
+                                "harman_2024" => "Harman 2024",
+                                "jm1_df" => "JM-1 DF",
+                                "df_tilt" => "Diffuse Field",
+                                _ => curve.name.as_str(),
+                            };
+                            SegmentedOption {
+                                id: SharedString::from(format!("peq-target-btn-{i}")),
+                                label: SharedString::from(short),
+                                disabled: false,
+                                on_click: Box::new(cx.listener(move |this, _ev, _w, cx| {
+                                    this.select_peq_target_curve(id_click.clone(), cx);
+                                })),
+                            }
+                        })
+                        .collect();
+
                     bar.child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .pr(px(4.0))
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette::TEXT_MUTED))
                                     .child(s.peq_target_label),
                             )
-                            .children(view.peq_target_curves.iter().enumerate().map(
-                                |(i, curve)| {
-                                    let is_sel = active_target_id == Some(curve.id.as_str());
-                                    let id_click = curve.id.clone();
-                                    let short = match curve.id.as_str() {
-                                        "vdsf_5128" => "VDSF 5128",
-                                        "harman_2024" => "Harman 2024",
-                                        "jm1_df" => "JM-1 DF",
-                                        "df_tilt" => "Diffuse Field",
-                                        _ => curve.name.as_str(),
-                                    };
-                                    let btn = Button::new(SharedString::from(format!(
-                                        "peq-target-btn-{i}"
-                                    )))
-                                    .xsmall()
-                                    .label(short)
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.select_peq_target_curve(id_click.clone(), cx);
-                                    }));
-                                    if is_sel && view.peq_show_target_fr {
-                                        btn.primary()
-                                    } else {
-                                        btn.secondary()
-                                    }
-                                },
+                            .child(render_sliding_segmented_control(
+                                "peq-target-seg",
+                                selected_target_ix,
+                                74.0,
+                                true,
+                                SegmentedTone::Cyan,
+                                target_opts,
                             )),
                     )
                 }),
@@ -1143,6 +1156,11 @@ fn render_response_curve_card(
                                 })
                                 .overflow_hidden()
                                 .cursor_pointer()
+                                .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                                    if !*hovered {
+                                        this.clear_peq_chart_hover(cx);
+                                    }
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, event, window, cx| {
@@ -1181,7 +1199,35 @@ fn render_response_curve_card(
                                                               _cx| {
                                                             payload.bounds_cell.set(bounds);
                                                             paint_advanced_response_chart(
-                                                                bounds, &payload, t, 1.0, window,
+                                                                bounds, &payload, t, 1.0, 1.0,
+                                                                window,
+                                                            );
+                                                        },
+                                                    )
+                                                    .size_full(),
+                                                )
+                                            },
+                                        )
+                                        .into_any_element()
+                                } else if is_dragging && drag_start_gen > 0 {
+                                    div()
+                                        .size_full()
+                                        .with_animation(
+                                            ("peq-drag-expand", drag_start_gen),
+                                            motion::enter_animation(motion::DURATION_MICRO),
+                                            move |container, t| {
+                                                let payload = payload.clone();
+                                                container.child(
+                                                    canvas(
+                                                        |_bounds, _window, _cx| (),
+                                                        move |bounds: Bounds<Pixels>,
+                                                              _state,
+                                                              window,
+                                                              _cx| {
+                                                            payload.bounds_cell.set(bounds);
+                                                            paint_advanced_response_chart(
+                                                                bounds, &payload, 1.0, 1.0, t,
+                                                                window,
                                                             );
                                                         },
                                                     )
@@ -1207,7 +1253,35 @@ fn render_response_curve_card(
                                                               _cx| {
                                                             payload.bounds_cell.set(bounds);
                                                             paint_advanced_response_chart(
-                                                                bounds, &payload, 1.0, t, window,
+                                                                bounds, &payload, 1.0, t, 1.0,
+                                                                window,
+                                                            );
+                                                        },
+                                                    )
+                                                    .size_full(),
+                                                )
+                                            },
+                                        )
+                                        .into_any_element()
+                                } else if hovered_band.is_some() && hover_gen > 0 {
+                                    div()
+                                        .size_full()
+                                        .with_animation(
+                                            ("peq-hover-halo", hover_gen),
+                                            motion::enter_animation(motion::DURATION_MICRO),
+                                            move |container, t| {
+                                                let payload = payload.clone();
+                                                container.child(
+                                                    canvas(
+                                                        |_bounds, _window, _cx| (),
+                                                        move |bounds: Bounds<Pixels>,
+                                                              _state,
+                                                              window,
+                                                              _cx| {
+                                                            payload.bounds_cell.set(bounds);
+                                                            paint_advanced_response_chart(
+                                                                bounds, &payload, 1.0, 1.0, t,
+                                                                window,
                                                             );
                                                         },
                                                     )
@@ -1222,30 +1296,38 @@ fn render_response_curve_card(
                                         move |bounds: Bounds<Pixels>, _state, window, _cx| {
                                             payload.bounds_cell.set(bounds);
                                             paint_advanced_response_chart(
-                                                bounds, &payload, 1.0, 1.0, window,
+                                                bounds, &payload, 1.0, 1.0, 1.0, window,
                                             );
                                         },
                                     )
                                     .size_full()
                                     .into_any_element()
                                 })
-                                // Live anchored frequency/gain readout pill while dragging a handle
+                                // Live anchored frequency/gain readout pill while dragging or hovering a handle
                                 .when_some(drag_readout_pill, |chart, (x, y, hex, label)| {
                                     chart.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(x))
-                                            .top(px(y))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgba(0x121316f2))
-                                            .border_1()
-                                            .border_color(rgba((hex << 8) | 0xaa))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette::TEXT_PRIMARY))
-                                            .child(label),
+                                        div().absolute().left(px(x)).top(px(y)).child(
+                                            div()
+                                                .relative()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgba(0x121316f2))
+                                                .border_1()
+                                                .border_color(rgba((hex << 8) | 0xaa))
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette::TEXT_PRIMARY))
+                                                .child(label)
+                                                .with_animation(
+                                                    pill_anim_key,
+                                                    motion::enter_animation(motion::DURATION_MICRO),
+                                                    |pill, t| {
+                                                        pill.opacity(t).top(px(3.0 * (1.0 - t)))
+                                                    },
+                                                ),
+                                        ),
                                     )
                                 }),
                         )
@@ -1309,6 +1391,8 @@ fn render_vertical_eq_console(
         .child(div().w_full().flex().flex_row().gap(px(5.0)).children(
             bands.into_iter().enumerate().map(|(idx, band)| {
                 let is_selected = view.peq_selected_band == Some(idx);
+                let is_fader_dragging = view.peq_dragging_fader_band == Some(idx);
+                let active_target = if is_selected { 1.0_f32 } else { 0.0_f32 };
                 let disabled_band = band.filter_type == FilterType::Disabled;
                 let gain_unused = matches!(
                     band.filter_type,
@@ -1317,6 +1401,12 @@ fn render_vertical_eq_console(
                 let band_hex = BAND_COLORS[idx % BAND_COLORS.len()];
                 let fader_bounds = view.peq_fader_bounds[idx].clone();
                 let gain_val = band.gain;
+                let from_gain = view.peq_fader_gains_from[idx];
+                let morph_gen = view.peq_curve_anim_gen;
+                let morph_fader = morph_gen > 0
+                    && view.peq_dragging_chart_band.is_none()
+                    && view.peq_dragging_fader_band.is_none()
+                    && (from_gain - gain_val).abs() > 0.01;
 
                 div()
                     .id(SharedString::from(format!("peq-strip-{idx}")))
@@ -1326,17 +1416,7 @@ fn render_vertical_eq_console(
                     .overflow_hidden()
                     .p(px(4.5))
                     .rounded(px(8.0))
-                    .bg(if is_selected {
-                        rgb(palette::BG_NAV_ACTIVE)
-                    } else {
-                        rgb(palette::BG_PANEL)
-                    })
                     .border_1()
-                    .border_color(if is_selected {
-                        rgba((band_hex << 8) | 0x88)
-                    } else {
-                        rgb(palette::BORDER_PANEL)
-                    })
                     .when(disabled_band, |el| el.opacity(0.55))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.peq_selected_band = Some(idx);
@@ -1386,6 +1466,7 @@ fn render_vertical_eq_console(
                                         rgb(band_hex)
                                     })
                                     .hover(|s| s.border_color(rgb(band_hex)))
+                                    .active(|s| s.bg(rgb(palette::BG_PANEL)))
                                     .on_click(cx.listener(move |this, _ev, window, cx| {
                                         cx.stop_propagation();
                                         this.peq_selected_band = Some(idx);
@@ -1394,7 +1475,7 @@ fn render_vertical_eq_console(
                                     .child(short_filter_code(band.filter_type)),
                             ),
                     )
-                    // Interactive Vertical Gain Fader Track (52px tall)
+                    // Interactive Vertical Gain Fader Track (52px tall, synchronized with FR curve morph)
                     .child(
                         div()
                             .id(SharedString::from(format!("peq-fader-{idx}")))
@@ -1436,7 +1517,44 @@ fn render_vertical_eq_console(
                                     },
                                 ))
                             })
-                            .child(
+                            .child(if morph_fader {
+                                div()
+                                    .size_full()
+                                    .with_animation(
+                                        (
+                                            "peq-fader-morph",
+                                            morph_gen.wrapping_mul(16).wrapping_add(idx as u64),
+                                        ),
+                                        motion::enter_animation(motion::DURATION_POPOVER),
+                                        move |slot, t| {
+                                            let fb = fader_bounds.clone();
+                                            let interp_gain =
+                                                motion::lerp_f32(from_gain, gain_val, t);
+                                            slot.child(
+                                                canvas(
+                                                    |_b, _w, _cx| (),
+                                                    move |bounds: Bounds<Pixels>,
+                                                          _s,
+                                                          window,
+                                                          _cx| {
+                                                        fb.set(bounds);
+                                                        paint_vertical_fader(
+                                                            bounds,
+                                                            interp_gain,
+                                                            band_hex,
+                                                            gain_unused,
+                                                            is_selected,
+                                                            false,
+                                                            window,
+                                                        );
+                                                    },
+                                                )
+                                                .size_full(),
+                                            )
+                                        },
+                                    )
+                                    .into_any_element()
+                            } else {
                                 canvas(
                                     |_b, _w, _cx| (),
                                     move |bounds: Bounds<Pixels>, _s, window, _cx| {
@@ -1447,12 +1565,14 @@ fn render_vertical_eq_console(
                                             band_hex,
                                             gain_unused,
                                             is_selected,
+                                            is_fader_dragging,
                                             window,
                                         );
                                     },
                                 )
-                                .size_full(),
-                            ),
+                                .size_full()
+                                .into_any_element()
+                            }),
                     )
                     // Gain readout + wheel/click nudges
                     .child(render_strip_param_row(
@@ -1502,6 +1622,28 @@ fn render_vertical_eq_console(
                         },
                         cx,
                     ))
+                    .with_spring(
+                        ("peq-strip-spring", idx),
+                        SpringAnimation::new(motion::SPRING_SNAP).to(active_target),
+                        move |card, emphasis| {
+                            let t = emphasis.clamp(0.0, 1.0);
+                            let bg = motion::lerp_rgb_alpha(
+                                palette::BG_PANEL,
+                                0xFF,
+                                palette::BG_NAV_ACTIVE,
+                                0xFF,
+                                t,
+                            );
+                            let border = motion::lerp_rgb_alpha(
+                                palette::BORDER_PANEL,
+                                0xFF,
+                                band_hex,
+                                0x88,
+                                t,
+                            );
+                            card.bg(bg).border_color(border)
+                        },
+                    )
             }),
         ))
 }
@@ -1559,6 +1701,7 @@ fn render_strip_param_row(
                             s.bg(rgb(palette::BG_HOVER))
                                 .text_color(rgb(palette::TEXT_PRIMARY))
                         })
+                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             cx.stop_propagation();
                             dec_fn(this, -1, window, cx);
@@ -1594,6 +1737,7 @@ fn render_strip_param_row(
                             s.bg(rgb(palette::BG_HOVER))
                                 .text_color(rgb(palette::TEXT_PRIMARY))
                         })
+                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             cx.stop_propagation();
                             inc_fn(this, 1, window, cx);
@@ -1609,6 +1753,7 @@ fn paint_vertical_fader(
     accent_hex: u32,
     disabled: bool,
     selected: bool,
+    pressed: bool,
     window: &mut Window,
 ) {
     let w = bounds.size.width.as_f32();
@@ -1669,22 +1814,23 @@ fn paint_vertical_fader(
         );
     }
 
-    // Thumb handle (ReUI crisp white pill with accent ring when selected)
-    if selected {
-        let glow_r = 8.0_f32;
+    // Thumb handle (tactile halo on press/select without scaling jitter)
+    if pressed || selected {
+        let glow_r = if pressed { 9.5_f32 } else { 8.0_f32 };
+        let glow_alpha = if pressed { 0x66_u32 } else { 0x44_u32 };
         window.paint_quad(
             fill(
                 Bounds::new(
                     point(px(cx - glow_r), px(thumb_y - glow_r)),
                     size(px(glow_r * 2.0), px(glow_r * 2.0)),
                 ),
-                rgba((accent_hex << 8) | 0x44),
+                rgba((accent_hex << 8) | glow_alpha),
             )
             .corner_radii(px(glow_r)),
         );
     }
 
-    let thumb_r = 5.5_f32;
+    let thumb_r = if pressed { 5.2_f32 } else { 5.5_f32 };
     window.paint_quad(
         fill(
             Bounds::new(
@@ -1733,6 +1879,7 @@ fn paint_advanced_response_chart(
     payload: &ChartCurvesPayload,
     morph_t: f32,
     settle_t: f32,
+    halo_t: f32,
     window: &mut Window,
 ) {
     let w = bounds.size.width.as_f32();
@@ -1942,7 +2089,7 @@ fn paint_advanced_response_chart(
         }
     }
 
-    // 9. Interactive Draggable Band Nodes (B1..B8) with live drag halo & smooth release settle
+    // 9. Interactive Draggable Band Nodes (B1..B8) with smooth hover/drag halo & release settle
     for (idx, band) in payload.bands.iter().enumerate() {
         if band.filter_type == FilterType::Disabled {
             continue;
@@ -1950,16 +2097,27 @@ fn paint_advanced_response_chart(
         let db = sample_log_curve_at(&primary_curve_db, band.frequency as f64);
         let center = to_pt(band.frequency as f64, db);
         let is_sel = payload.selected_band == Some(idx);
+        let is_hover = payload.hovered_band == Some(idx);
         let is_drag = payload.dragging_band == Some(idx);
         let is_settling = payload.settle_band == Some(idx) && settle_t < 0.999;
         let hex = BAND_COLORS[idx % BAND_COLORS.len()];
 
         let (halo_r, halo_alpha) = if is_drag {
-            (13.5_f32, 0x66_u32)
+            (
+                motion::lerp_f32(9.0, 13.5, halo_t),
+                motion::lerp_f32(0x55 as f32, 0x66 as f32, halo_t).round() as u32,
+            )
         } else if is_settling {
             (
                 motion::lerp_f32(13.5, 9.0, settle_t),
                 motion::lerp_f32(0x66 as f32, 0x55 as f32, settle_t).round() as u32,
+            )
+        } else if is_hover {
+            let base_r = if is_sel { 9.0 } else { 5.5 };
+            let base_a = if is_sel { 0x55 as f32 } else { 0x26 as f32 };
+            (
+                motion::lerp_f32(base_r, 11.0, halo_t),
+                motion::lerp_f32(base_a, 0x58 as f32, halo_t).round() as u32,
             )
         } else if is_sel {
             (9.0_f32, 0x55_u32)
@@ -1982,9 +2140,11 @@ fn paint_advanced_response_chart(
         );
 
         let r = if is_drag {
-            6.0_f32
+            motion::lerp_f32(5.0, 6.0, halo_t)
         } else if is_settling {
             motion::lerp_f32(6.0, 5.0, settle_t)
+        } else if is_hover {
+            motion::lerp_f32(if is_sel { 5.0 } else { 3.6 }, 5.2, halo_t)
         } else if is_sel {
             5.0_f32
         } else {
