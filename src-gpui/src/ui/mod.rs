@@ -1,0 +1,4351 @@
+pub mod community_view;
+pub mod game_icons;
+pub mod game_mode_view;
+pub mod hub_webview;
+pub mod motion;
+pub mod peq_view;
+pub mod presets_view;
+pub mod settings_view;
+pub mod tray_popover;
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::{InteractiveElementExt as _, ScrollBounce};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, ThemeMode};
+use gpui_kit::{
+    canvas, div, point, prelude::FluentBuilder as _, px, rgb, rgba, Animation, AnimationExt as _,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, PathBuilder, PathPromptOptions, Pixels, Render,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, WindowControlArea,
+};
+
+use crate::backup::{
+    parse_backup_json, serialize_backup_json, BackupImportSummary, CustomPeqBackup,
+};
+use crate::community::{
+    download_community_preset_bands, fetch_community_presets, product_uuid_for_pid,
+    CommunityPresetItem, CommunityPresetPage, CommunitySort, CommunitySource,
+};
+use crate::game_detector::{normalize_exe_name, GameModeConfig, GameModeStatusDto};
+use crate::hid::DeviceStatusDto;
+use crate::i18n::{Language, Strings};
+use crate::icon::{render_custom_icon, IconGlyph, IconShape, IconSpec, RgbaImage};
+use crate::peq::{
+    auto_eq_to_target, calculate_auto_pre_gain_db, default_flat_bands, evaluate_response_curve_db,
+    format_apo_text, parse_apo_text, rays_stock_fr_db, target_fr_curves, FilterType, FrCurve,
+    PeqAbCompare, PeqBand, PeqCompareSlot, PeqHistory, PeqSnapshot, RAYS_PEQ_BAND_COUNT,
+    RAYS_PEQ_INDEX,
+};
+use crate::saved_presets::{
+    compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key, SavedPreset,
+};
+use crate::state::{preset_short_name, AppBackend, PRESETS};
+
+use self::community_view::COMMUNITY_PAGE_SIZE;
+
+use self::game_mode_view::derive_display_name;
+use self::peq_view::{
+    clamp_pre_gain_db, log_spaced_frequencies, next_filter_type, step_band_frequency,
+    step_band_gain, step_band_q, PEQ_CURVE_POINTS,
+};
+use self::presets_view::{clamp_global_gain_db, format_db, format_vid_pid, QUICK_GAIN_PRESETS_DB};
+use self::settings_view::sanitize_badge_text;
+
+/// Unified 1Terminal × MOONDROP palette tokens — single source of truth across all views.
+/// Outer canvas `#0b0c0e`, floating panels `#121316` with `1px #1e2026` hairlines,
+/// elevated tiles `#191b1f` (hover `#202329`), active nav `#22252b`, electric cyan `#22d3ee` accent.
+pub(crate) mod palette {
+    pub const BG_APP: u32 = 0x0b0c0e;
+    pub const BG_PANEL: u32 = 0x121316;
+    pub const BG_TOPBAR_CONTROL: u32 = 0x14161a;
+    pub const BG_TILE: u32 = 0x191b1f;
+    pub const BG_ELEVATED: u32 = 0x191b1f;
+    pub const BG_HOVER: u32 = 0x202329;
+    pub const BG_NAV_ACTIVE: u32 = 0x22252b;
+    pub const BORDER_PANEL: u32 = 0x1e2026;
+    pub const BORDER: u32 = 0x23262e;
+    pub const BORDER_SUBTLE: u32 = 0x1c1e24;
+    pub const TEXT_PRIMARY: u32 = 0xf4f4f5;
+    pub const TEXT_SECONDARY: u32 = 0xa1a1aa;
+    pub const TEXT_MUTED: u32 = 0x71717a;
+    pub const ACCENT: u32 = 0x22d3ee;
+    pub const ACCENT_HOVER: u32 = 0x3ce0f7;
+    pub const ACCENT_ACTIVE: u32 = 0x06b6d4;
+    pub const ACCENT_SOFT: u32 = 0x22d3ee24;
+    pub const ACCENT_BORDER: u32 = 0x22d3ee59;
+    pub const ACCENT_BORDER_STRONG: u32 = 0x22d3ee8c;
+    pub const SUCCESS: u32 = 0x2dd48f;
+    pub const WARNING: u32 = 0xf5a524;
+    pub const DANGER: u32 = 0xef4444;
+}
+
+/// Configures the `gpui-kit` global `Theme` in the 1Terminal dark palette (`#0b0c0e` outer frame,
+/// `#121316` floating panels, `#191b1f` tiles/inputs, electric cyan `#22d3ee` primary accent).
+pub fn apply_dark_theme(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        let bg_app = rgb(palette::BG_APP).into();
+        let bg_panel = rgb(palette::BG_PANEL).into();
+        let bg_tile = rgb(palette::BG_TILE).into();
+        let bg_hover = rgb(palette::BG_HOVER).into();
+        let border = rgb(palette::BORDER).into();
+        let border_panel = rgb(palette::BORDER_PANEL).into();
+        let text_primary = rgb(palette::TEXT_PRIMARY).into();
+        let text_muted = rgb(palette::TEXT_MUTED).into();
+        let accent = rgb(palette::ACCENT).into();
+        let accent_hover = rgb(palette::ACCENT_HOVER).into();
+        let accent_active = rgb(palette::ACCENT_ACTIVE).into();
+        let on_accent = rgb(palette::BG_APP).into();
+
+        theme.background = bg_app;
+        theme.foreground = text_primary;
+        theme.popover = bg_panel;
+        theme.popover_foreground = text_primary;
+        theme.sidebar = bg_panel;
+        theme.sidebar_foreground = text_primary;
+        theme.sidebar_border = border_panel;
+        theme.border = border;
+        theme.input = border;
+        theme.muted = bg_tile;
+        theme.muted_foreground = text_muted;
+        theme.secondary = bg_tile;
+        theme.secondary_hover = bg_hover;
+        theme.secondary_active = bg_panel;
+        theme.secondary_foreground = text_primary;
+        theme.button = bg_tile;
+        theme.button_hover = bg_hover;
+        theme.button_active = bg_panel;
+        theme.button_foreground = text_primary;
+        theme.primary = accent;
+        theme.primary_hover = accent_hover;
+        theme.primary_active = accent_active;
+        theme.primary_foreground = on_accent;
+        theme.button_primary = accent;
+        theme.button_primary_hover = accent_hover;
+        theme.button_primary_active = accent_active;
+        theme.button_primary_foreground = on_accent;
+        theme.accent = bg_hover;
+        theme.accent_foreground = text_primary;
+        theme.ring = accent;
+        theme.slider_bar = accent;
+        theme.slider_thumb = text_primary;
+        theme.switch = bg_hover;
+        theme.switch_thumb = text_primary;
+        theme.success = rgb(palette::SUCCESS).into();
+        theme.warning = rgb(palette::WARNING).into();
+        theme.danger = rgb(palette::DANGER).into();
+        theme.radius = px(8.0);
+        theme.radius_lg = px(12.0);
+    });
+}
+
+/// Top-level navigation tabs in the main MOONDROP Hub window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Presets,
+    Peq,
+    Community,
+    GameMode,
+    Settings,
+}
+
+impl NavTab {
+    pub const ALL: [NavTab; 5] = [
+        NavTab::Presets,
+        NavTab::Peq,
+        NavTab::Community,
+        NavTab::GameMode,
+        NavTab::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Presets => "Presets & Gain",
+            Self::Peq => "Parametric EQ",
+            Self::Community => "Community EQ",
+            Self::GameMode => "Auto Game Mode",
+            Self::Settings => "Settings & Icon",
+        }
+    }
+
+    pub fn sidebar_label(self) -> &'static str {
+        match self {
+            Self::Presets => "Presets",
+            Self::Peq => "Custom EQ",
+            Self::Community => "Community",
+            Self::GameMode => "Auto Game",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub fn page_title(self) -> &'static str {
+        self.sidebar_label()
+    }
+
+    pub fn localized_label(self, s: &'static Strings) -> &'static str {
+        match self {
+            Self::Presets => s.nav_presets,
+            Self::Peq => s.nav_peq,
+            Self::Community => s.nav_community,
+            Self::GameMode => s.nav_game_mode,
+            Self::Settings => s.nav_settings,
+        }
+    }
+
+    pub fn rail_label(self) -> &'static str {
+        match self {
+            Self::Presets => "Presets",
+            Self::Peq => "EQ",
+            Self::Community => "Hub",
+            Self::GameMode => "Game",
+            Self::Settings => "Sys",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Presets => "EQ",
+            Self::Peq => "DSP",
+            Self::Community => "HUB",
+            Self::GameMode => "AUTO",
+            Self::Settings => "SYS",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Presets => "Hardware EQ presets and DAC global output gain",
+            Self::Peq => "8-band 96 kHz Q30 biquad parametric equalizer",
+            Self::Community => "User-published MOONDROP shared PEQ configs",
+            Self::GameMode => "Automatic game detection and per-title preset rules",
+            Self::Settings => "Startup preferences, lightweight mode, and tray icon",
+        }
+    }
+}
+
+fn fallback_game_status() -> GameModeStatusDto {
+    let cfg = GameModeConfig::default();
+    GameModeStatusDto {
+        enabled: cfg.enabled,
+        revert_on_exit: cfg.revert_on_exit,
+        default_preset_index: cfg.default_preset_index,
+        detected_exe: None,
+        detected_game_name: None,
+        active_rule_preset: None,
+        active_rule_saved_preset_id: None,
+        rules: cfg.rules,
+    }
+}
+
+/// Global desktop keyboard shortcut intents dispatched by `MoondropAppView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    SwitchTab(NavTab),
+    Refresh,
+    FocusSearch,
+    UndoPeq,
+    RedoPeq,
+    TogglePeqAb,
+    Escape,
+}
+
+/// Pure keyboard shortcut classifier (guarantees text inputs are never hijacked).
+pub fn classify_shortcut(
+    key: &str,
+    primary_mod: bool,
+    shift: bool,
+    alt: bool,
+    active_tab: NavTab,
+    input_focused: bool,
+) -> Option<ShortcutAction> {
+    if alt {
+        return None;
+    }
+    let k = key.to_ascii_lowercase();
+    if primary_mod && !shift {
+        match k.as_str() {
+            "1" => return Some(ShortcutAction::SwitchTab(NavTab::Presets)),
+            "2" => return Some(ShortcutAction::SwitchTab(NavTab::Peq)),
+            "3" => return Some(ShortcutAction::SwitchTab(NavTab::Community)),
+            "4" => return Some(ShortcutAction::SwitchTab(NavTab::GameMode)),
+            "5" | "," => return Some(ShortcutAction::SwitchTab(NavTab::Settings)),
+            "r" => return Some(ShortcutAction::Refresh),
+            "f" => return Some(ShortcutAction::FocusSearch),
+            "z" if active_tab == NavTab::Peq && !input_focused => {
+                return Some(ShortcutAction::UndoPeq);
+            }
+            "y" if active_tab == NavTab::Peq && !input_focused => {
+                return Some(ShortcutAction::RedoPeq);
+            }
+            "b" if active_tab == NavTab::Peq => return Some(ShortcutAction::TogglePeqAb),
+            _ => {}
+        }
+    } else if primary_mod && shift {
+        if k == "z" && active_tab == NavTab::Peq && !input_focused {
+            return Some(ShortcutAction::RedoPeq);
+        }
+    } else if !primary_mod && !shift {
+        match k.as_str() {
+            "f5" => return Some(ShortcutAction::Refresh),
+            "escape" => return Some(ShortcutAction::Escape),
+            "b" if active_tab == NavTab::Peq && !input_focused => {
+                return Some(ShortcutAction::TogglePeqAb);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn default_backup_directory() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let docs = PathBuf::from(&profile).join("Documents");
+        if docs.is_dir() {
+            return docs;
+        }
+        return PathBuf::from(profile);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Main GPUI window root view (rendered inside `gpui_kit::component::Root`).
+pub struct MoondropAppView {
+    pub(crate) backend: Arc<AppBackend>,
+    pub(crate) tray_icon_tx: Option<Sender<RgbaImage>>,
+    pub(crate) open_backup_webview_tx: Option<Sender<()>>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) active_tab: NavTab,
+    pub(crate) tab_transition_gen: u64,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) sidebar_toggle_gen: u64,
+    pub(crate) language: Language,
+    pub(crate) device_status: DeviceStatusDto,
+    pub(crate) game_status: GameModeStatusDto,
+    pub(crate) official_presets: Vec<SavedPreset>,
+    pub(crate) saved_presets: Vec<SavedPreset>,
+    pub(crate) favorites: Vec<String>,
+    pub(crate) active_saved_preset_id: Option<String>,
+    pub(crate) presets_search_input: Entity<InputState>,
+    pub(crate) presets_filter_gen: u64,
+    pub(crate) last_applied_preset_key: Option<String>,
+    pub(crate) preset_apply_confirm_gen: u64,
+    pub(crate) last_toggled_fav_key: Option<String>,
+    pub(crate) fav_star_anim_gen: u64,
+    pub(crate) status_message: Option<String>,
+    pub(crate) status_seq: u64,
+    pub(crate) status_is_error: bool,
+    pub(crate) status_exiting: bool,
+    pub(crate) busy: bool,
+    pub(crate) status_synced_once: bool,
+    pub(crate) pending_refresh: bool,
+    pub(crate) gain_slider: Entity<SliderState>,
+    pub(crate) gain_preview_db: f32,
+    pub(crate) gain_display_from_db: f32,
+    pub(crate) gain_glide_gen: u64,
+    pub(crate) peq_bands: [PeqBand; RAYS_PEQ_BAND_COUNT],
+    pub(crate) peq_pre_gain_db: f32,
+    pub(crate) peq_pre_gain_slider: Entity<SliderState>,
+    pub(crate) peq_ab: PeqAbCompare,
+    pub(crate) peq_history: PeqHistory,
+    pub(crate) peq_drag_start_snapshot: Option<PeqSnapshot>,
+    pub(crate) peq_pre_gain_drag_start: Option<PeqSnapshot>,
+    pub(crate) peq_curve_anim_from: Vec<f32>,
+    pub(crate) peq_target_anim_from: Option<Vec<f32>>,
+    pub(crate) peq_curve_anim_gen: u64,
+    pub(crate) peq_drag_settle_band: Option<usize>,
+    pub(crate) peq_drag_settle_gen: u64,
+    pub(crate) peq_dirty: bool,
+    pub(crate) peq_loaded_from_device: bool,
+    // Advanced EQ website multi-curve lines state (Original FR, Equalized FR, Target, Per-Band)
+    pub(crate) peq_fr_mode: bool,
+    pub(crate) peq_show_original_fr: bool,
+    pub(crate) peq_show_equalized_fr: bool,
+    pub(crate) peq_show_target_fr: bool,
+    pub(crate) peq_show_delta_curve: bool,
+    pub(crate) peq_show_band_curves: bool,
+    pub(crate) peq_target_curve_id: Option<String>,
+    pub(crate) peq_selected_band: Option<usize>,
+    pub(crate) peq_dragging_chart_band: Option<usize>,
+    pub(crate) peq_dragging_fader_band: Option<usize>,
+    pub(crate) peq_chart_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) peq_fader_bounds: [Rc<Cell<Bounds<Pixels>>>; RAYS_PEQ_BAND_COUNT],
+    pub(crate) peq_stock_fr_db: Vec<f32>,
+    pub(crate) peq_target_curves: Vec<FrCurve>,
+    pub(crate) peq_preset_name_input: Entity<InputState>,
+    // Community Shared Configs UI state
+    pub(crate) community_source: CommunitySource,
+    pub(crate) community_sort: CommunitySort,
+    pub(crate) community_search_input: Entity<InputState>,
+    pub(crate) community_page: CommunityPresetPage,
+    pub(crate) community_page_gen: u64,
+    pub(crate) community_loading: bool,
+    pub(crate) community_loaded_once: bool,
+    pub(crate) community_error: Option<String>,
+    pub(crate) community_applying_uuid: Option<String>,
+    pub(crate) community_saving_uuid: Option<String>,
+    // Auto Game Mode UI state
+    pub(crate) game_exe_input: Entity<InputState>,
+    pub(crate) game_display_input: Entity<InputState>,
+    pub(crate) game_search_input: Entity<InputState>,
+    pub(crate) game_selected_preset: Option<u8>,
+    pub(crate) game_selected_saved_preset_id: Option<String>,
+    pub(crate) game_picker_open: bool,
+    pub(crate) game_picker_open_gen: u64,
+    pub(crate) game_picker_loading: bool,
+    pub(crate) running_exes: Vec<String>,
+    // Settings & Live Tray Icon Editor state
+    pub(crate) autostart_enabled: bool,
+    pub(crate) lightweight_mode: bool,
+    pub(crate) icon_spec: IconSpec,
+    pub(crate) icon_badge_input: Entity<InputState>,
+    pub(crate) icon_preview: RgbaImage,
+    pub(crate) main_scroll_handle: ScrollHandle,
+    pub(crate) main_smooth_scroll: motion::SmoothScrollState,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl MoondropAppView {
+    pub fn new(
+        backend: Arc<AppBackend>,
+        tray_icon_tx: Option<Sender<RgbaImage>>,
+        open_backup_webview_tx: Option<Sender<()>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if !cx.theme().is_dark() {
+            apply_dark_theme(cx);
+        }
+
+        let game_status = backend
+            .game_mode_status()
+            .unwrap_or_else(|_| fallback_game_status());
+        let official_presets = backend.official_presets();
+        let saved_presets = backend.saved_presets();
+        let favorites = backend.favorites();
+        let active_saved_preset_id = backend.active_saved_preset_id();
+        let sidebar_collapsed = backend.is_sidebar_collapsed();
+        let language = backend.language();
+        let s = language.strings();
+        let autostart_enabled = backend.is_autostart_enabled();
+        let lightweight_mode = backend.is_lightweight_mode();
+        let icon_spec = IconSpec::default();
+        let icon_preview = backend.load_tray_icon();
+
+        let gain_slider = cx.new(|_| {
+            SliderState::new()
+                .min(-18.0)
+                .max(0.0)
+                .step(0.5)
+                .default_value(0.0)
+        });
+
+        let peq_pre_gain_slider = cx.new(|_| {
+            SliderState::new()
+                .min(-12.0)
+                .max(12.0)
+                .step(0.5)
+                .default_value(0.0)
+        });
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let presets_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.presets_search_placeholder));
+        let community_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.community_search_placeholder));
+        let peq_preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.peq_save_placeholder));
+        let game_exe_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.game_exe_placeholder));
+        let game_display_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.game_display_placeholder));
+        let game_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.game_search_placeholder));
+        let icon_badge_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("MD")
+                .default_value(icon_spec.badge_text.clone())
+        });
+
+        let gain_sub = cx.subscribe_in(
+            &gain_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => {
+                    this.gain_preview_db = clamp_global_gain_db(value.end());
+                    cx.notify();
+                }
+                SliderEvent::Release(value) => {
+                    let db = clamp_global_gain_db(value.end());
+                    this.gain_preview_db = db;
+                    this.apply_global_gain(db, window, cx);
+                }
+            },
+        );
+
+        let presets_search_sub = cx.subscribe_in(
+            &presets_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.presets_filter_gen = this.presets_filter_gen.wrapping_add(1);
+                    cx.notify();
+                }
+            },
+        );
+
+        let pre_gain_sub = cx.subscribe_in(
+            &peq_pre_gain_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => {
+                    this.ensure_custom_a_for_edit(window, cx);
+                    if this.peq_pre_gain_drag_start.is_none() {
+                        this.peq_pre_gain_drag_start = Some(this.current_peq_snapshot());
+                    }
+                    this.peq_pre_gain_db = clamp_pre_gain_db(value.end());
+                    this.peq_dirty = true;
+                    cx.notify();
+                }
+                SliderEvent::Release(value) => {
+                    this.ensure_custom_a_for_edit(window, cx);
+                    let before = this
+                        .peq_pre_gain_drag_start
+                        .take()
+                        .unwrap_or_else(|| this.current_peq_snapshot());
+                    this.peq_pre_gain_db = clamp_pre_gain_db(value.end());
+                    this.peq_dirty = true;
+                    let after = this.current_peq_snapshot();
+                    this.peq_history.push(before, &after);
+                    cx.notify();
+                }
+            },
+        );
+
+        let game_search_sub = cx.subscribe_in(
+            &game_search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
+        let game_exe_sub = cx.subscribe_in(
+            &game_exe_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_game_rule_form(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let game_display_sub = cx.subscribe_in(
+            &game_display_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_game_rule_form(window, cx);
+                }
+            },
+        );
+
+        let badge_sub = cx.subscribe_in(
+            &icon_badge_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = state.read(cx).value().to_string();
+                    let sanitized = sanitize_badge_text(&raw);
+                    if raw != sanitized {
+                        state.update(cx, |s, cx| s.set_value(sanitized.clone(), window, cx));
+                    }
+                    this.icon_spec.badge_text = sanitized;
+                    this.icon_preview = render_custom_icon(&this.icon_spec, 64);
+                    cx.notify();
+                }
+            },
+        );
+
+        let community_search_sub = cx.subscribe_in(
+            &community_search_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.fetch_community_page(1, window, cx);
+                }
+            },
+        );
+
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_game_status(cx);
+            }
+        });
+
+        let mut view = Self {
+            backend,
+            tray_icon_tx,
+            open_backup_webview_tx,
+            focus_handle,
+            active_tab: NavTab::Presets,
+            tab_transition_gen: 0,
+            sidebar_collapsed,
+            sidebar_toggle_gen: 0,
+            language,
+            device_status: DeviceStatusDto::disconnected(),
+            game_status,
+            official_presets,
+            saved_presets,
+            favorites,
+            active_saved_preset_id,
+            presets_search_input,
+            presets_filter_gen: 0,
+            last_applied_preset_key: None,
+            preset_apply_confirm_gen: 0,
+            last_toggled_fav_key: None,
+            fav_star_anim_gen: 0,
+            status_message: None,
+            status_seq: 0,
+            status_is_error: false,
+            status_exiting: false,
+            busy: false,
+            status_synced_once: false,
+            pending_refresh: false,
+            gain_slider,
+            gain_preview_db: 0.0,
+            gain_display_from_db: 0.0,
+            gain_glide_gen: 0,
+            peq_bands: default_flat_bands(),
+            peq_pre_gain_db: 0.0,
+            peq_pre_gain_slider,
+            peq_ab: PeqAbCompare::default(),
+            peq_history: PeqHistory::default(),
+            peq_drag_start_snapshot: None,
+            peq_pre_gain_drag_start: None,
+            peq_curve_anim_from: vec![0.0; PEQ_CURVE_POINTS],
+            peq_target_anim_from: None,
+            peq_curve_anim_gen: 0,
+            peq_drag_settle_band: None,
+            peq_drag_settle_gen: 0,
+            peq_dirty: false,
+            peq_loaded_from_device: false,
+            peq_fr_mode: true,
+            peq_show_original_fr: true,
+            peq_show_equalized_fr: true,
+            peq_show_target_fr: true,
+            peq_show_delta_curve: false,
+            peq_show_band_curves: true,
+            peq_target_curve_id: Some("vdsf_5128".to_string()),
+            peq_selected_band: Some(0),
+            peq_dragging_chart_band: None,
+            peq_dragging_fader_band: None,
+            peq_chart_bounds: Rc::new(Cell::new(Bounds::default())),
+            peq_fader_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
+            peq_stock_fr_db: rays_stock_fr_db(),
+            peq_target_curves: target_fr_curves(),
+            peq_preset_name_input,
+            community_source: CommunitySource::UserShared,
+            community_sort: CommunitySort::Download,
+            community_search_input,
+            community_page: CommunityPresetPage::default(),
+            community_page_gen: 0,
+            community_loading: false,
+            community_loaded_once: false,
+            community_error: None,
+            community_applying_uuid: None,
+            community_saving_uuid: None,
+            game_exe_input,
+            game_display_input,
+            game_search_input,
+            game_selected_preset: None,
+            game_selected_saved_preset_id: None,
+            game_picker_open: false,
+            game_picker_open_gen: 0,
+            game_picker_loading: false,
+            running_exes: Vec::new(),
+            autostart_enabled,
+            lightweight_mode,
+            icon_spec,
+            icon_badge_input,
+            icon_preview,
+            main_scroll_handle: ScrollHandle::default(),
+            main_smooth_scroll: motion::SmoothScrollState::default(),
+            _subscriptions: vec![
+                gain_sub,
+                presets_search_sub,
+                pre_gain_sub,
+                community_search_sub,
+                game_search_sub,
+                game_exe_sub,
+                game_display_sub,
+                badge_sub,
+                activation_sub,
+            ],
+        };
+
+        view.refresh_all(window, cx);
+        view
+    }
+
+    fn push_toast(&mut self, msg: String, is_error: bool, cx: &mut Context<Self>) {
+        self.status_message = Some(msg);
+        self.status_is_error = is_error;
+        self.status_exiting = false;
+        self.status_seq = self.status_seq.wrapping_add(1);
+        let seq = self.status_seq;
+        let hold = if is_error {
+            Duration::from_millis(5200)
+        } else {
+            Duration::from_millis(3800)
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(hold).await;
+            let should_animate_exit = this
+                .update(cx, |view, cx| {
+                    if view.status_seq != seq || view.status_message.is_none() {
+                        return false;
+                    }
+                    if cx.reduce_motion() {
+                        view.status_message = None;
+                        view.status_exiting = false;
+                        cx.notify();
+                        return false;
+                    }
+                    view.status_exiting = true;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+
+            if should_animate_exit {
+                cx.background_executor()
+                    .timer(motion::DURATION_TOAST_EXIT)
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.status_seq == seq {
+                        view.status_message = None;
+                        view.status_exiting = false;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.status_message.is_none() {
+            return;
+        }
+        if cx.reduce_motion() {
+            self.status_message = None;
+            self.status_exiting = false;
+            cx.notify();
+            return;
+        }
+        let seq = self.status_seq;
+        self.status_exiting = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(motion::DURATION_TOAST_EXIT)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.status_seq == seq {
+                    view.status_message = None;
+                    view.status_exiting = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_status_message(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast(msg.into(), false, cx);
+    }
+
+    pub(crate) fn set_error_message(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast(msg.into(), true, cx);
+    }
+
+    pub(crate) fn current_peq_snapshot(&self) -> PeqSnapshot {
+        PeqSnapshot::new(self.peq_bands, self.peq_pre_gain_db)
+    }
+
+    pub(crate) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.presets_search_input,
+            &self.peq_preset_name_input,
+            &self.community_search_input,
+            &self.game_exe_input,
+            &self.game_display_input,
+            &self.game_search_input,
+            &self.icon_badge_input,
+        ]
+        .into_iter()
+        .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn clear_presets_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.presets_search_input.read(cx).value().is_empty() {
+            self.presets_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.presets_filter_gen = self.presets_filter_gen.wrapping_add(1);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_shortcut_action(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutAction::SwitchTab(tab) => {
+                window.focus(&self.focus_handle, cx);
+                self.switch_to_tab(tab, window, cx);
+            }
+            ShortcutAction::Refresh => {
+                if self.active_tab == NavTab::Community {
+                    let page = self.community_page.page_index.max(1);
+                    self.fetch_community_page(page, window, cx);
+                } else {
+                    self.refresh_all(window, cx);
+                }
+            }
+            ShortcutAction::FocusSearch => match self.active_tab {
+                NavTab::Presets => {
+                    let handle = self.presets_search_input.focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                NavTab::Community => {
+                    let handle = self.community_search_input.focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                NavTab::GameMode => {
+                    let handle = self.game_search_input.focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                _ => {}
+            },
+            ShortcutAction::UndoPeq => self.undo_peq(window, cx),
+            ShortcutAction::RedoPeq => self.redo_peq(window, cx),
+            ShortcutAction::TogglePeqAb => self.toggle_peq_ab_compare(window, cx),
+            ShortcutAction::Escape => {
+                if self.active_tab == NavTab::Presets
+                    && !self.presets_search_input.read(cx).value().is_empty()
+                {
+                    self.clear_presets_search(window, cx);
+                } else if self.active_tab == NavTab::Community
+                    && !self.community_search_input.read(cx).value().is_empty()
+                {
+                    self.community_search_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    window.focus(&self.focus_handle, cx);
+                    self.fetch_community_page(1, window, cx);
+                } else if self.active_tab == NavTab::GameMode && self.game_picker_open {
+                    self.game_picker_open = false;
+                    cx.notify();
+                } else if self.active_tab == NavTab::GameMode
+                    && !self.game_search_input.read(cx).value().is_empty()
+                {
+                    self.game_search_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                } else if self.is_any_text_input_focused(window, cx) {
+                    window.focus(&self.focus_handle, cx);
+                } else if self.status_message.is_some() {
+                    self.dismiss_toast(cx);
+                }
+            }
+        }
+    }
+
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        let primary_mod = mods.control || mods.platform;
+        let input_focused = self.is_any_text_input_focused(window, cx);
+        let Some(action) = classify_shortcut(
+            &event.keystroke.key,
+            primary_mod,
+            mods.shift,
+            mods.alt,
+            self.active_tab,
+            input_focused,
+        ) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.handle_shortcut_action(action, window, cx);
+    }
+
+    fn current_target_curve_points(&self) -> Option<Vec<f32>> {
+        self.peq_target_curve_id
+            .as_deref()
+            .and_then(|id| self.peq_target_curves.iter().find(|c| c.id == id))
+            .map(|c| c.points_db.clone())
+    }
+
+    pub(crate) fn select_peq_target_curve(&mut self, target_id: String, cx: &mut Context<Self>) {
+        if self.peq_target_curve_id.as_deref() == Some(target_id.as_str())
+            && self.peq_show_target_fr
+        {
+            return;
+        }
+        self.peq_target_anim_from = self.current_target_curve_points();
+        let freqs = log_spaced_frequencies(PEQ_CURVE_POINTS);
+        self.peq_curve_anim_from =
+            evaluate_response_curve_db(&self.peq_bands, self.peq_pre_gain_db, &freqs);
+        self.peq_target_curve_id = Some(target_id);
+        self.peq_show_target_fr = true;
+        self.peq_curve_anim_gen = self.peq_curve_anim_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn snapshot_peq_curve_before_change(&mut self) {
+        let freqs = log_spaced_frequencies(PEQ_CURVE_POINTS);
+        self.peq_curve_anim_from =
+            evaluate_response_curve_db(&self.peq_bands, self.peq_pre_gain_db, &freqs);
+        self.peq_target_anim_from = None;
+        self.peq_curve_anim_gen = self.peq_curve_anim_gen.wrapping_add(1);
+    }
+
+    /// Cleanly exits Flat (B) compare mode back to preserved Custom (A) before a band/fader edit.
+    pub(crate) fn ensure_custom_a_for_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(custom_a) = self.peq_ab.exit_to_custom_a() {
+            self.peq_bands = custom_a.bands;
+            self.sync_pre_gain_slider(custom_a.pre_gain_db, window, cx);
+            self.set_status_message("Exited Flat (B) — editing Custom (A)", cx);
+            return true;
+        }
+        false
+    }
+
+    /// One-click A/B Quick Compare (`A: Custom` ↔ `B: Flat / Bypass`).
+    /// Preserves Custom A intact, morphs the B&K 5128 curve smoothly, and previews on USB-HID when connected.
+    pub(crate) fn toggle_peq_ab_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let current = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        let (next_slot, next_snap) = self.peq_ab.toggle(current);
+        self.peq_bands = next_snap.bands;
+        self.sync_pre_gain_slider(next_snap.pre_gain_db, window, cx);
+
+        let label = match next_slot {
+            PeqCompareSlot::FlatB => "Comparing: Flat (B) — Bypass EQ",
+            PeqCompareSlot::CustomA => "Active: Custom (A)",
+        };
+        self.set_status_message(label, cx);
+
+        if self.device_status.connected {
+            let preview_bands = self.peq_bands;
+            let preview_pre = self.peq_pre_gain_db;
+            let backend = self.backend.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend.write_peq_preview(&preview_bands, preview_pre) })
+                    .await;
+                if let Err(err) = res {
+                    let _ = this.update_in(cx, |view, _w, cx| {
+                        view.set_error_message(format!("A/B preview sync failed: {err}"), cx);
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn undo_peq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.peq_history.has_undo() || self.busy {
+            return;
+        }
+        if let Some(custom_a) = self.peq_ab.exit_to_custom_a() {
+            self.peq_bands = custom_a.bands;
+            self.sync_pre_gain_slider(custom_a.pre_gain_db, window, cx);
+        }
+        let current = self.current_peq_snapshot();
+        let Some(prev) = self.peq_history.undo(current) else {
+            return;
+        };
+        self.snapshot_peq_curve_before_change();
+        self.peq_bands = prev.bands;
+        self.sync_pre_gain_slider(prev.pre_gain_db, window, cx);
+        self.peq_dirty = true;
+        self.set_status_message("Undid PEQ edit", cx);
+    }
+
+    pub(crate) fn redo_peq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.peq_history.has_redo() || self.busy {
+            return;
+        }
+        if let Some(custom_a) = self.peq_ab.exit_to_custom_a() {
+            self.peq_bands = custom_a.bands;
+            self.sync_pre_gain_slider(custom_a.pre_gain_db, window, cx);
+        }
+        let current = self.current_peq_snapshot();
+        let Some(next) = self.peq_history.redo(current) else {
+            return;
+        };
+        self.snapshot_peq_curve_before_change();
+        self.peq_bands = next.bands;
+        self.sync_pre_gain_slider(next.pre_gain_db, window, cx);
+        self.peq_dirty = true;
+        self.set_status_message("Redid PEQ edit", cx);
+    }
+
+    /// Opens native save dialog and writes a versioned JSON backup of Custom EQ, favourites,
+    /// saved presets, and Auto Game Mode mappings.
+    pub(crate) fn export_backup_via_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let peq_to_export = self
+            .peq_ab
+            .saved_custom_a()
+            .cloned()
+            .unwrap_or_else(|| self.current_peq_snapshot());
+        let backup = self
+            .backend
+            .export_user_backup(Some(CustomPeqBackup::from_array(
+                peq_to_export.bands,
+                peq_to_export.pre_gain_db,
+            )));
+        let json = match serialize_backup_json(&backup) {
+            Ok(j) => j,
+            Err(err) => {
+                self.set_error_message(err, cx);
+                return;
+            }
+        };
+        let summary = BackupImportSummary {
+            favourites_count: backup.favourites.len(),
+            saved_presets_count: backup.saved_presets.len(),
+            game_mappings_count: backup.game_mappings.len(),
+            restored_peq: Some((peq_to_export.bands, peq_to_export.pre_gain_db)),
+        };
+        let toast_msg = summary.format_toast("Exported");
+        let dir = default_backup_directory();
+        let rx = cx.prompt_for_new_path(&dir, Some("moondrop-hub-backup.json"));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
+            let write_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&path, json) })
+                .await;
+            let _ = this.update_in(cx, |view, _w, cx| match write_res {
+                Ok(()) => view.set_status_message(toast_msg, cx),
+                Err(err) => view.set_error_message(format!("Backup export failed: {err}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Opens native open dialog, validates a JSON backup file, and imports it safely without
+    /// ever corrupting existing user data on error.
+    pub(crate) fn import_backup_via_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import MOONDROP Hub Backup (.json)".into()),
+        });
+        let backend = self.backend.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Could not read backup file: {e}"))?;
+                    let parsed = parse_backup_json(&raw)?;
+                    backend
+                        .import_user_backup(&parsed)
+                        .map_err(|e| format!("Backup import failed: {e}"))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| match result {
+                Ok(summary) => {
+                    view.refresh_game_status(cx);
+                    if let Some((bands, pre_gain)) = summary.restored_peq {
+                        view.peq_ab.reset();
+                        let before = view.current_peq_snapshot();
+                        view.snapshot_peq_curve_before_change();
+                        view.peq_bands = bands;
+                        view.sync_pre_gain_slider(pre_gain, window, cx);
+                        let after = view.current_peq_snapshot();
+                        view.peq_history.push(before, &after);
+                        view.peq_dirty = true;
+                    }
+                    view.set_status_message(summary.format_toast("Imported"), cx);
+                }
+                Err(err) => {
+                    view.set_error_message(err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_game_status(&mut self, cx: &mut Context<Self>) {
+        if let Ok(status) = self.backend.game_mode_status() {
+            self.game_status = status;
+        }
+        self.saved_presets = self.backend.saved_presets();
+        self.favorites = self.backend.favorites();
+        self.active_saved_preset_id = self.backend.active_saved_preset_id();
+        self.language = self.backend.language();
+        cx.notify();
+    }
+
+    pub(crate) fn strings(&self) -> &'static Strings {
+        self.language.strings()
+    }
+
+    pub(crate) fn set_language(
+        &mut self,
+        lang: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.language == lang {
+            return;
+        }
+        self.language = self.backend.set_language(lang);
+        let s = self.language.strings();
+        self.presets_search_input.update(cx, |st, cx| {
+            st.set_placeholder(s.presets_search_placeholder, window, cx)
+        });
+        self.community_search_input.update(cx, |st, cx| {
+            st.set_placeholder(s.community_search_placeholder, window, cx)
+        });
+        self.peq_preset_name_input.update(cx, |st, cx| {
+            st.set_placeholder(s.peq_save_placeholder, window, cx)
+        });
+        self.game_exe_input.update(cx, |st, cx| {
+            st.set_placeholder(s.game_exe_placeholder, window, cx)
+        });
+        self.game_display_input.update(cx, |st, cx| {
+            st.set_placeholder(s.game_display_placeholder, window, cx)
+        });
+        self.game_search_input.update(cx, |st, cx| {
+            st.set_placeholder(s.game_search_placeholder, window, cx)
+        });
+        self.set_status_message(
+            format!("{}: {}", s.toast_language_updated, lang.native_name()),
+            cx,
+        );
+    }
+
+    pub(crate) fn is_favorite(&self, key: &str) -> bool {
+        self.favorites.iter().any(|k| k == key)
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, key: String, label: String, cx: &mut Context<Self>) {
+        match self.backend.toggle_favorite(&key) {
+            Ok((favs, is_fav)) => {
+                self.favorites = favs;
+                self.last_toggled_fav_key = Some(key);
+                self.fav_star_anim_gen = self.fav_star_anim_gen.wrapping_add(1);
+                self.set_status_message(
+                    if is_fav {
+                        format!("★ Added \"{label}\" to Favourites")
+                    } else {
+                        format!("Removed \"{label}\" from Favourites")
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.set_error_message(format!("Favourite update failed: {err}"), cx),
+        }
+    }
+
+    /// Toggles favourite for a Community EQ preset; if not yet saved offline, downloads & saves
+    /// its 8 PEQ bands automatically so it works offline in Favourites & Tray Popover.
+    pub(crate) fn favorite_community_preset(
+        &mut self,
+        item: CommunityPresetItem,
+        source_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_offline = self.saved_presets.iter().any(|p| p.id == item.uuid)
+            || self.official_presets.iter().any(|p| p.id == item.uuid);
+        if already_offline {
+            self.toggle_favorite(item.uuid, item.title, cx);
+            return;
+        }
+        if self.community_saving_uuid.is_some() {
+            return;
+        }
+        let title = item.title.clone();
+        self.community_saving_uuid = Some(item.uuid.clone());
+        self.status_message = Some(format!("Saving & starring \"{title}\"..."));
+        self.status_is_error = false;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bands = download_community_preset_bands(&item.file)?;
+                    let preset = SavedPreset {
+                        id: item.uuid,
+                        title: item.title,
+                        author: item.author,
+                        desc: item.desc,
+                        source: source_label.to_string(),
+                        tags: item.tags,
+                        bands: bands.to_vec(),
+                    };
+                    backend
+                        .save_preset_and_favorite(preset)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.community_saving_uuid = None;
+                match result {
+                    Ok((presets, favs)) => {
+                        view.saved_presets = presets;
+                        view.favorites = favs;
+                        view.set_status_message(
+                            format!("★ Saved & pinned \"{title}\" to Favourites"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.set_error_message(format!("Favourite failed: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn saved_preset_title(&self, id: &str) -> Option<&str> {
+        self.saved_presets
+            .iter()
+            .chain(self.official_presets.iter())
+            .find(|p| p.id == id)
+            .map(|p| p.title.as_str())
+    }
+
+    pub(crate) fn switch_to_tab(
+        &mut self,
+        tab: NavTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+            self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            self.main_smooth_scroll.reset();
+            if tab == NavTab::Community && !self.community_loaded_once {
+                self.fetch_community_page(1, window, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_main_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.reduce_motion() || event.delta.precise() {
+            return;
+        }
+        let line_height = window.line_height();
+        let delta_y: f32 = event.delta.pixel_delta(line_height).y.into();
+        let current_y: f32 = self.main_scroll_handle.offset().y.into();
+        let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
+        if max_y <= 0.5 {
+            return;
+        }
+        cx.stop_propagation();
+        let started = self
+            .main_smooth_scroll
+            .push_wheel_delta(current_y, max_y, delta_y * 1.15);
+        if started {
+            self.schedule_main_scroll_frame(window, cx);
+        }
+    }
+
+    fn schedule_main_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                let now = std::time::Instant::now();
+                let dt = this
+                    .main_smooth_scroll
+                    .last_tick
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                    .unwrap_or(1.0 / 60.0);
+                this.main_smooth_scroll.last_tick = Some(now);
+
+                let offset = this.main_scroll_handle.offset();
+                let current_y: f32 = offset.y.into();
+                let max_y: f32 = this.main_scroll_handle.max_offset().y.into();
+
+                if let Some(next_y) = this.main_smooth_scroll.step(current_y, max_y, dt) {
+                    this.main_scroll_handle
+                        .set_offset(point(offset.x, px(next_y)));
+                    cx.notify();
+                    if this.main_smooth_scroll.animating {
+                        this.schedule_main_scroll_frame(window, cx);
+                    }
+                }
+            });
+        });
+    }
+
+    pub(crate) fn sync_global_gain_slider(
+        &mut self,
+        gain_db: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = clamp_global_gain_db(gain_db);
+        self.gain_preview_db = clamped;
+        self.gain_slider
+            .update(cx, |slider, cx| slider.set_value(clamped, window, cx));
+    }
+
+    pub(crate) fn sync_pre_gain_slider(
+        &mut self,
+        pre_gain_db: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = clamp_pre_gain_db(pre_gain_db);
+        self.peq_pre_gain_db = clamped;
+        self.peq_pre_gain_slider
+            .update(cx, |slider, cx| slider.set_value(clamped, window, cx));
+    }
+
+    fn finish_busy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = false;
+        cx.notify();
+        if self.pending_refresh {
+            self.pending_refresh = false;
+            self.refresh_all(window, cx);
+        }
+    }
+
+    /// Queries USB-HID device status off the UI thread and refreshes in-memory game mode state.
+    pub fn refresh_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_game_status(cx);
+        if self.busy {
+            self.pending_refresh = true;
+            return;
+        }
+        self.pending_refresh = false;
+        self.busy = true;
+        self.status_message = Some("Scanning USB-HID devices...".to_string());
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.get_status() })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.status_synced_once = true;
+                match result {
+                    Ok(status) => {
+                        let gain = status.global_gain_db;
+                        let connected = status.connected;
+                        view.device_status = status;
+                        view.sync_global_gain_slider(gain, window, cx);
+                        let msg = if connected {
+                            view.strings().toast_device_synced
+                        } else {
+                            view.strings().toast_no_device
+                        };
+                        view.set_status_message(msg, cx);
+                    }
+                    Err(err) => {
+                        view.set_error_message(format!("Status error: {err}"), cx);
+                    }
+                }
+                view.finish_busy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Switches hardware EQ preset off the UI thread with immediate optimistic highlight
+    /// (rolls back cleanly with an error shake if the HID write fails).
+    pub(crate) fn apply_preset(
+        &mut self,
+        preset_index: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let prev_eq_index = self.device_status.active_eq_index;
+        self.device_status.active_eq_index = preset_index;
+        self.busy = true;
+        self.status_message = Some(format!(
+            "Applying {} preset...",
+            preset_short_name(preset_index)
+        ));
+        self.status_is_error = false;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_eq_preset(preset_index) })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.status_synced_once = true;
+                match result {
+                    Ok(status) => {
+                        let gain = status.global_gain_db;
+                        view.device_status = status;
+                        view.sync_global_gain_slider(gain, window, cx);
+                        view.last_applied_preset_key = Some(hardware_favorite_key(preset_index));
+                        view.preset_apply_confirm_gen =
+                            view.preset_apply_confirm_gen.wrapping_add(1);
+                        view.set_status_message(
+                            format!("Preset saved: {}", preset_short_name(preset_index)),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.device_status.active_eq_index = prev_eq_index;
+                        view.set_error_message(format!("Preset failed: {err}"), cx);
+                    }
+                }
+                view.finish_busy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Writes DAC global gain (`-18.0` to `0.0 dB`) to device flash off the UI thread.
+    pub(crate) fn apply_global_gain(
+        &mut self,
+        gain_db: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let clamped = clamp_global_gain_db(gain_db);
+        if (self.gain_preview_db - clamped).abs() > 0.05 {
+            self.gain_display_from_db = self.gain_preview_db;
+            self.gain_glide_gen = self.gain_glide_gen.wrapping_add(1);
+        }
+        self.sync_global_gain_slider(clamped, window, cx);
+        self.busy = true;
+        self.status_message = Some(format!("Saving gain {clamped:.1} dB..."));
+        self.status_is_error = false;
+        self.status_exiting = false;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_global_gain(clamped) })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.status_synced_once = true;
+                match result {
+                    Ok(status) => {
+                        let actual = status.global_gain_db;
+                        view.device_status = status;
+                        view.sync_global_gain_slider(actual, window, cx);
+                        view.set_status_message(format!("Global gain saved ({actual:.1} dB)"), cx);
+                    }
+                    Err(err) => {
+                        let fallback = view.device_status.global_gain_db;
+                        view.sync_global_gain_slider(fallback, window, cx);
+                        view.set_error_message(format!("Gain write failed: {err}"), cx);
+                    }
+                }
+                view.finish_busy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reads all 8 PEQ bands and pre-gain from hardware off the UI thread.
+    pub(crate) fn read_peq_from_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status_message = Some("Reading 8-band PEQ from device...".to_string());
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bands = backend.read_peq_bands()?;
+                    let pre_gain = backend.read_pre_gain().unwrap_or(0.0);
+                    Ok::<(Vec<PeqBand>, f32), crate::error::HidError>((bands, pre_gain))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.status_synced_once = true;
+                match result {
+                    Ok((bands, pre_gain)) => {
+                        view.peq_ab.reset();
+                        let before = view.current_peq_snapshot();
+                        view.snapshot_peq_curve_before_change();
+                        for (idx, band) in bands.into_iter().take(RAYS_PEQ_BAND_COUNT).enumerate() {
+                            view.peq_bands[idx] = band.sanitized();
+                        }
+                        view.sync_pre_gain_slider(pre_gain, window, cx);
+                        let after = view.current_peq_snapshot();
+                        view.peq_history.push(before, &after);
+                        view.peq_dirty = false;
+                        view.peq_loaded_from_device = true;
+                        view.set_status_message("Loaded 8-band PEQ from device", cx);
+                    }
+                    Err(err) => {
+                        view.set_error_message(format!("PEQ read failed: {err}"), cx);
+                    }
+                }
+                view.finish_busy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Writes pre-gain and all 8 PEQ bands to Custom PEQ (slot 7) and saves to flash off the UI thread.
+    pub(crate) fn apply_peq_to_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.peq_ab.is_comparing_flat() {
+            self.set_status_message("Switch back to Custom (A) before writing to device", cx);
+            return;
+        }
+        let bands = self.peq_bands;
+        let pre_gain = clamp_pre_gain_db(self.peq_pre_gain_db);
+
+        self.busy = true;
+        self.status_message = Some("Writing PEQ coefficients & saving to flash...".to_string());
+        self.status_is_error = false;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let applied_pre = backend.set_pre_gain(pre_gain)?;
+                    backend.write_peq_bands(&bands, true)?;
+                    let status = backend.get_status()?;
+                    Ok::<(DeviceStatusDto, f32), crate::error::HidError>((status, applied_pre))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.status_synced_once = true;
+                match result {
+                    Ok((status, applied_pre)) => {
+                        let gain = status.global_gain_db;
+                        view.device_status = status;
+                        view.sync_global_gain_slider(gain, window, cx);
+                        view.sync_pre_gain_slider(applied_pre, window, cx);
+                        view.peq_dirty = false;
+                        view.peq_loaded_from_device = true;
+                        view.set_status_message("Custom PEQ & Pre-Gain saved to flash", cx);
+                    }
+                    Err(err) => {
+                        view.set_error_message(format!("PEQ write failed: {err}"), cx);
+                    }
+                }
+                view.finish_busy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Resets local PEQ bands and pre-gain to flat 0.0 dB immediately (curve morphs smoothly).
+    pub(crate) fn reset_peq_flat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.peq_ab.is_comparing_flat() {
+            return;
+        }
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        self.peq_bands = default_flat_bands();
+        self.sync_pre_gain_slider(0.0, window, cx);
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_dirty = true;
+        self.set_status_message("Reset PEQ curve to flat (click Write Config to flash)", cx);
+    }
+
+    pub(crate) fn cycle_band_filter(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx < self.peq_bands.len() {
+            self.ensure_custom_a_for_edit(window, cx);
+            let before = self.current_peq_snapshot();
+            self.snapshot_peq_curve_before_change();
+            self.peq_bands[idx].filter_type = next_filter_type(self.peq_bands[idx].filter_type);
+            let after = self.current_peq_snapshot();
+            self.peq_history.push(before, &after);
+            self.peq_dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn nudge_band_frequency(
+        &mut self,
+        idx: usize,
+        delta_steps: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx < self.peq_bands.len() {
+            self.ensure_custom_a_for_edit(window, cx);
+            let before = self.current_peq_snapshot();
+            self.snapshot_peq_curve_before_change();
+            self.peq_bands[idx].frequency =
+                step_band_frequency(self.peq_bands[idx].frequency, delta_steps);
+            let after = self.current_peq_snapshot();
+            self.peq_history.push(before, &after);
+            self.peq_dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn nudge_band_q(
+        &mut self,
+        idx: usize,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx < self.peq_bands.len() {
+            self.ensure_custom_a_for_edit(window, cx);
+            let before = self.current_peq_snapshot();
+            self.snapshot_peq_curve_before_change();
+            self.peq_bands[idx].q = step_band_q(self.peq_bands[idx].q, delta);
+            let after = self.current_peq_snapshot();
+            self.peq_history.push(before, &after);
+            self.peq_dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn nudge_band_gain(
+        &mut self,
+        idx: usize,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx < self.peq_bands.len() {
+            self.ensure_custom_a_for_edit(window, cx);
+            let before = self.current_peq_snapshot();
+            self.snapshot_peq_curve_before_change();
+            self.peq_bands[idx].gain = step_band_gain(self.peq_bands[idx].gain, delta);
+            let after = self.current_peq_snapshot();
+            self.peq_history.push(before, &after);
+            self.peq_dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn nudge_pre_gain(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_custom_a_for_edit(window, cx);
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        let next = clamp_pre_gain_db(self.peq_pre_gain_db + delta);
+        self.sync_pre_gain_slider(next, window, cx);
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn zero_pre_gain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_custom_a_for_edit(window, cx);
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        self.sync_pre_gain_slider(0.0, window, cx);
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_auto_pre_gain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_custom_a_for_edit(window, cx);
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        let auto_db = calculate_auto_pre_gain_db(&self.peq_bands);
+        self.sync_pre_gain_slider(auto_db, window, cx);
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_dirty = true;
+        self.set_status_message(format!("Auto Pre-Gain set to {auto_db:.1} dB"), cx);
+    }
+
+    /// Runs the built-in 8-band AutoEQ solver to match MOONDROP Rays Stock FR to the active Target Curve.
+    pub(crate) fn run_auto_eq_to_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.peq_ab.is_comparing_flat() {
+            return;
+        }
+        let target_curve = self
+            .peq_target_curve_id
+            .as_deref()
+            .and_then(|id| self.peq_target_curves.iter().find(|c| c.id == id))
+            .or_else(|| self.peq_target_curves.first())
+            .cloned();
+
+        let Some(target) = target_curve else {
+            self.set_error_message("No target curve available for AutoEQ", cx);
+            return;
+        };
+
+        let freqs = log_spaced_frequencies(PEQ_CURVE_POINTS);
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        self.peq_bands = auto_eq_to_target(&self.peq_stock_fr_db, &target.points_db, &freqs);
+        let auto_pre = calculate_auto_pre_gain_db(&self.peq_bands);
+        self.sync_pre_gain_slider(auto_pre, window, cx);
+        self.peq_fr_mode = true;
+        self.peq_show_target_fr = true;
+        self.peq_target_curve_id = Some(target.id.clone());
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_dirty = true;
+        self.set_status_message(
+            format!(
+                "AutoEQ fitted to {} (Auto Pre-Gain {auto_pre:.1} dB)",
+                target.name
+            ),
+            cx,
+        );
+    }
+
+    /// Copies the current 8-band PEQ settings to the system clipboard in Equalizer APO format.
+    pub(crate) fn export_peq_apo_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let snap = self
+            .peq_ab
+            .saved_custom_a()
+            .cloned()
+            .unwrap_or_else(|| self.current_peq_snapshot());
+        let text = format_apo_text(&snap.bands, snap.pre_gain_db);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_status_message("Copied Equalizer APO PEQ text to clipboard", cx);
+    }
+
+    /// Reads Equalizer APO text (e.g. from squig.link / AutoEQ) from clipboard and loads it into PEQ.
+    pub(crate) fn import_peq_apo_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.peq_ab.is_comparing_flat() {
+            return;
+        }
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.set_error_message("Clipboard is empty (copy Equalizer APO text first)", cx);
+            return;
+        };
+        match parse_apo_text(&raw) {
+            Ok((bands, pre_opt)) => {
+                let before = self.current_peq_snapshot();
+                self.snapshot_peq_curve_before_change();
+                self.peq_bands = bands;
+                let next_pre = pre_opt.unwrap_or_else(|| calculate_auto_pre_gain_db(&bands));
+                self.sync_pre_gain_slider(next_pre, window, cx);
+                let after = self.current_peq_snapshot();
+                self.peq_history.push(before, &after);
+                self.peq_dirty = true;
+                self.set_status_message(
+                    format!("Imported Equalizer APO PEQ (Pre-Gain {next_pre:.1} dB)"),
+                    cx,
+                );
+            }
+            Err(err) => self.set_error_message(err, cx),
+        }
+    }
+
+    /// Starts direct interactive dragging of the nearest PEQ band node on the FR graph.
+    pub(crate) fn begin_peq_chart_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_custom_a_for_edit(window, cx);
+        let bounds = self.peq_chart_bounds.get();
+        let Some(band_idx) = peq_view::pick_chart_band_at_position(bounds, event.position, self)
+        else {
+            return;
+        };
+        self.peq_drag_start_snapshot = Some(self.current_peq_snapshot());
+        self.peq_selected_band = Some(band_idx);
+        self.peq_dragging_chart_band = Some(band_idx);
+        self.peq_drag_settle_band = None;
+        // Disable 180ms morph during live drag so the curve tracks the pointer 1:1 with zero lag.
+        self.peq_curve_anim_gen = 0;
+        self.apply_chart_pointer_position(band_idx, event.position, cx);
+    }
+
+    /// Updates dragged band's frequency & gain smoothly while dragging on the FR graph.
+    pub(crate) fn update_peq_chart_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(band_idx) = self.peq_dragging_chart_band else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_peq_chart_drag(cx);
+            return;
+        }
+        self.apply_chart_pointer_position(band_idx, event.position, cx);
+    }
+
+    pub(crate) fn end_peq_chart_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(band_idx) = self.peq_dragging_chart_band.take() {
+            if let Some(before) = self.peq_drag_start_snapshot.take() {
+                let after = self.current_peq_snapshot();
+                self.peq_history.push(before, &after);
+            }
+            self.peq_drag_settle_band = Some(band_idx);
+            self.peq_drag_settle_gen = self.peq_drag_settle_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn apply_chart_pointer_position(
+        &mut self,
+        band_idx: usize,
+        pos: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.peq_chart_bounds.get();
+        if let Some((freq, gain)) = peq_view::chart_position_to_band_params(bounds, pos, self) {
+            if let Some(band) = self.peq_bands.get_mut(band_idx) {
+                band.frequency = freq;
+                if !matches!(
+                    band.filter_type,
+                    FilterType::Disabled | FilterType::LowPass | FilterType::HighPass
+                ) {
+                    band.gain = gain;
+                }
+                self.peq_dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Starts vertical fader drag for channel `band_idx` (`0..8`) in the 8-band mixer strip.
+    pub(crate) fn begin_peq_fader_drag(
+        &mut self,
+        band_idx: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if band_idx >= self.peq_bands.len() {
+            return;
+        }
+        self.ensure_custom_a_for_edit(window, cx);
+        if matches!(
+            self.peq_bands[band_idx].filter_type,
+            FilterType::Disabled | FilterType::LowPass | FilterType::HighPass
+        ) {
+            self.peq_selected_band = Some(band_idx);
+            cx.notify();
+            return;
+        }
+        self.peq_drag_start_snapshot = Some(self.current_peq_snapshot());
+        self.peq_selected_band = Some(band_idx);
+        self.peq_dragging_fader_band = Some(band_idx);
+        self.peq_curve_anim_gen = 0;
+        self.apply_fader_pointer_y(band_idx, event.position.y, cx);
+    }
+
+    pub(crate) fn update_peq_fader_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(band_idx) = self.peq_dragging_fader_band else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_peq_fader_drag(cx);
+            return;
+        }
+        self.apply_fader_pointer_y(band_idx, event.position.y, cx);
+    }
+
+    pub(crate) fn end_peq_fader_drag(&mut self, cx: &mut Context<Self>) {
+        if self.peq_dragging_fader_band.take().is_some() {
+            if let Some(before) = self.peq_drag_start_snapshot.take() {
+                let after = self.current_peq_snapshot();
+                self.peq_history.push(before, &after);
+            }
+            cx.notify();
+        }
+    }
+
+    fn apply_fader_pointer_y(
+        &mut self,
+        band_idx: usize,
+        pointer_y: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.peq_fader_bounds[band_idx].get();
+        let h = bounds.size.height.as_f32();
+        if h <= 4.0 {
+            return;
+        }
+        let ny = ((pointer_y.as_f32() - bounds.origin.y.as_f32()) / h).clamp(0.0, 1.0);
+        // Top = +15.0 dB, Middle = 0.0 dB, Bottom = -15.0 dB
+        let raw_gain = 15.0 - ny * 30.0;
+        let snapped = ((raw_gain * 10.0).round() / 10.0).clamp(-15.0, 15.0);
+        let clean = if snapped.abs() < 0.05 { 0.0 } else { snapped };
+        self.peq_bands[band_idx].gain = clean;
+        self.peq_dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn save_current_peq_as_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.peq_ab.is_comparing_flat() {
+            self.set_status_message("Switch back to Custom (A) before saving preset", cx);
+            return;
+        }
+        let raw_name = self.peq_preset_name_input.read(cx).value().to_string();
+        let title = if raw_name.trim().is_empty() {
+            format!("Custom PEQ #{}", self.saved_presets.len() + 1)
+        } else {
+            raw_name.trim().to_string()
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let preset = SavedPreset {
+            id: format!("custom-{stamp}"),
+            title: title.clone(),
+            author: "My Tuning".to_string(),
+            desc: "Created in Advanced PEQ".to_string(),
+            source: "Custom".to_string(),
+            tags: vec!["Custom".to_string()],
+            bands: self.peq_bands.to_vec(),
+        };
+        match self.backend.save_preset(preset) {
+            Ok(presets) => {
+                self.saved_presets = presets;
+                self.peq_preset_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_status_message(format!("Saved \"{title}\" to offline Presets & Tray"), cx);
+            }
+            Err(err) => self.set_error_message(format!("Save failed: {err}"), cx),
+        }
+    }
+
+    // --- Community Shared Configs actions ---
+
+    pub(crate) fn set_community_source(
+        &mut self,
+        source: CommunitySource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.community_source != source {
+            self.community_source = source;
+            self.fetch_community_page(1, window, cx);
+        }
+    }
+
+    pub(crate) fn set_community_sort(
+        &mut self,
+        sort: CommunitySort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.community_sort != sort {
+            self.community_sort = sort;
+            self.fetch_community_page(1, window, cx);
+        }
+    }
+
+    pub(crate) fn fetch_community_page(
+        &mut self,
+        page_index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.community_loading {
+            return;
+        }
+        let product_uuid = product_uuid_for_pid(self.device_status.product_id).to_string();
+        let source = self.community_source;
+        let sort = self.community_sort;
+        let search = self.community_search_input.read(cx).value().to_string();
+
+        self.community_loading = true;
+        self.community_loaded_once = true;
+        self.community_error = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_community_presets(
+                        &product_uuid,
+                        source,
+                        sort,
+                        &search,
+                        page_index,
+                        COMMUNITY_PAGE_SIZE,
+                    )
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.community_loading = false;
+                match result {
+                    Ok(page) => {
+                        view.community_page = page;
+                        view.community_page_gen = view.community_page_gen.wrapping_add(1);
+                        view.community_error = None;
+                    }
+                    Err(err) => {
+                        view.community_error = Some(err.clone());
+                        view.set_error_message(format!("Community fetch failed: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads a community `.txt` PEQ preset and either loads it into the native PEQ editor
+    /// (`flash_to_device = false`) or flashes it directly to hardware (`flash_to_device = true`).
+    pub(crate) fn apply_community_preset(
+        &mut self,
+        uuid: String,
+        title: String,
+        file_path: String,
+        flash_to_device: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.community_applying_uuid.is_some() || (flash_to_device && self.busy) {
+            return;
+        }
+        self.community_applying_uuid = Some(uuid);
+        if flash_to_device {
+            self.busy = true;
+        }
+        self.status_message = Some(if flash_to_device {
+            format!("Downloading & flashing \"{title}\"...")
+        } else {
+            format!("Downloading \"{title}\"...")
+        });
+        self.status_is_error = false;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bands = download_community_preset_bands(&file_path)?;
+                    if flash_to_device {
+                        let applied_pre = backend
+                            .write_peq_bands_auto_pre_gain(&bands, true)
+                            .map_err(|e| e.to_string())?;
+                        let status = backend.get_status().map_err(|e| e.to_string())?;
+                        Ok::<
+                            (
+                                [PeqBand; RAYS_PEQ_BAND_COUNT],
+                                Option<(DeviceStatusDto, f32)>,
+                            ),
+                            String,
+                        >((bands, Some((status, applied_pre))))
+                    } else {
+                        Ok((bands, None))
+                    }
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.community_applying_uuid = None;
+                match result {
+                    Ok((bands, status_opt)) => {
+                        view.peq_ab.reset();
+                        let before = view.current_peq_snapshot();
+                        view.snapshot_peq_curve_before_change();
+                        view.peq_bands = bands;
+                        view.peq_loaded_from_device = true;
+                        if let Some((status, applied_pre)) = status_opt {
+                            let gain = status.global_gain_db;
+                            view.device_status = status;
+                            view.sync_global_gain_slider(gain, window, cx);
+                            view.sync_pre_gain_slider(applied_pre, window, cx);
+                            let after = view.current_peq_snapshot();
+                            view.peq_history.push(before, &after);
+                            view.peq_dirty = false;
+                            view.set_status_message(
+                                format!(
+                                    "Flashed \"{title}\" (Auto Pre-Gain {applied_pre:.1} dB)"
+                                ),
+                                cx,
+                            );
+                        } else {
+                            let auto_pre = crate::peq::calculate_auto_pre_gain_db(&view.peq_bands);
+                            view.sync_pre_gain_slider(auto_pre, window, cx);
+                            let after = view.current_peq_snapshot();
+                            view.peq_history.push(before, &after);
+                            view.peq_dirty = true;
+                            view.active_tab = NavTab::Peq;
+                            view.tab_transition_gen = view.tab_transition_gen.wrapping_add(1);
+                            view.set_status_message(
+                                format!(
+                                    "Loaded \"{title}\" into PEQ editor (Auto Pre-Gain {auto_pre:.1} dB)"
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        view.set_error_message(format!("Preset error: {err}"), cx);
+                    }
+                }
+                if flash_to_device {
+                    view.finish_busy(window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads a website preset's 8 PEQ bands and saves it permanently in the local app library
+    /// (`saved-presets.json`) so it works offline in Presets, Tray Popover, and Auto Game Mode.
+    pub(crate) fn save_community_preset(
+        &mut self,
+        item: CommunityPresetItem,
+        source_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.community_saving_uuid.is_some() {
+            return;
+        }
+        let title = item.title.clone();
+        self.community_saving_uuid = Some(item.uuid.clone());
+        self.status_message = Some(format!("Saving \"{title}\" to app..."));
+        self.status_is_error = false;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bands = download_community_preset_bands(&item.file)?;
+                    let preset = SavedPreset {
+                        id: item.uuid,
+                        title: item.title,
+                        author: item.author,
+                        desc: item.desc,
+                        source: source_label.to_string(),
+                        tags: item.tags,
+                        bands: bands.to_vec(),
+                    };
+                    backend.save_preset(preset).map_err(|e| e.to_string())
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.community_saving_uuid = None;
+                match result {
+                    Ok(presets) => {
+                        view.saved_presets = presets;
+                        view.set_status_message(
+                            format!("Saved \"{title}\" — now available offline in Presets, Tray & Auto Game"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.set_error_message(format!("Save failed: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Removes an offline saved website preset from the app library (and clears any game rules using it).
+    pub(crate) fn remove_saved_preset(&mut self, id: &str, cx: &mut Context<Self>) {
+        let removed_title = self
+            .saved_preset_title(id)
+            .unwrap_or("Saved preset")
+            .to_string();
+        match self.backend.remove_saved_preset(id) {
+            Ok(presets) => {
+                self.saved_presets = presets;
+                self.favorites = self.backend.favorites();
+                self.active_saved_preset_id = self.backend.active_saved_preset_id();
+                if self.game_selected_saved_preset_id.as_deref() == Some(id) {
+                    self.game_selected_saved_preset_id = None;
+                }
+                if let Ok(gs) = self.backend.game_mode_status() {
+                    self.game_status = gs;
+                }
+                self.set_status_message(format!("Removed \"{removed_title}\" from app"), cx);
+            }
+            Err(err) => self.set_error_message(format!("Remove failed: {err}"), cx),
+        }
+    }
+
+    /// Flashes an offline saved website preset directly to hardware (`Slot 7`) off the UI thread.
+    pub(crate) fn apply_saved_preset(
+        &mut self,
+        id: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let prev_eq = self.device_status.active_eq_index;
+        let prev_saved = self.active_saved_preset_id.clone();
+        self.device_status.active_eq_index = RAYS_PEQ_INDEX;
+        self.active_saved_preset_id = Some(id.clone());
+        self.busy = true;
+        self.status_message = Some(format!("Flashing saved preset \"{title}\"..."));
+        self.status_is_error = false;
+        cx.notify();
+
+        let id_confirm = id.clone();
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.apply_saved_preset(&id) })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.status_synced_once = true;
+                match result {
+                    Ok((status, bands)) => {
+                        let gain = status.global_gain_db;
+                        view.device_status = status;
+                        view.sync_global_gain_slider(gain, window, cx);
+                        view.active_saved_preset_id = view.backend.active_saved_preset_id();
+                        view.last_applied_preset_key = Some(id_confirm);
+                        view.preset_apply_confirm_gen =
+                            view.preset_apply_confirm_gen.wrapping_add(1);
+                        view.peq_ab.reset();
+                        let before = view.current_peq_snapshot();
+                        view.snapshot_peq_curve_before_change();
+                        for (i, b) in bands.into_iter().take(RAYS_PEQ_BAND_COUNT).enumerate() {
+                            view.peq_bands[i] = b;
+                        }
+                        let auto_pre = crate::peq::calculate_auto_pre_gain_db(&view.peq_bands);
+                        view.sync_pre_gain_slider(auto_pre, window, cx);
+                        let after = view.current_peq_snapshot();
+                        view.peq_history.push(before, &after);
+                        view.peq_loaded_from_device = true;
+                        view.peq_dirty = false;
+                        view.set_status_message(
+                            format!("Active saved preset: {title} (Pre-Gain {auto_pre:.1} dB)"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.device_status.active_eq_index = prev_eq;
+                        view.active_saved_preset_id = prev_saved;
+                        view.set_error_message(format!("Flash failed: {err}"), cx);
+                    }
+                }
+                view.finish_busy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Loads an offline saved or bundled Official MOONDROP preset into the native PEQ editor.
+    pub(crate) fn load_saved_preset_to_peq(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preset) = self
+            .saved_presets
+            .iter()
+            .chain(self.official_presets.iter())
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.peq_ab.reset();
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        for (i, b) in preset
+            .bands
+            .into_iter()
+            .take(RAYS_PEQ_BAND_COUNT)
+            .enumerate()
+        {
+            self.peq_bands[i] = b;
+        }
+        let auto_pre = crate::peq::calculate_auto_pre_gain_db(&self.peq_bands);
+        self.sync_pre_gain_slider(auto_pre, window, cx);
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_loaded_from_device = true;
+        self.peq_dirty = true;
+        self.active_tab = NavTab::Peq;
+        self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+        self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.main_smooth_scroll.reset();
+        self.set_status_message(
+            format!(
+                "Loaded \"{}\" into PEQ editor (Auto Pre-Gain {auto_pre:.1} dB)",
+                preset.title
+            ),
+            cx,
+        );
+    }
+
+    // --- Auto Game Mode actions ---
+
+    pub(crate) fn set_game_mode_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match self.backend.set_game_mode_enabled(enabled) {
+            Ok(status) => {
+                self.game_status = status;
+                self.set_status_message(
+                    if enabled {
+                        "Auto-Detect Game Mode enabled"
+                    } else {
+                        "Auto-Detect Game Mode paused"
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.set_status_message(format!("Game mode error: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn set_game_mode_revert_on_exit(&mut self, revert: bool, cx: &mut Context<Self>) {
+        match self.backend.set_game_mode_revert_on_exit(revert) {
+            Ok(status) => {
+                self.game_status = status;
+                self.set_status_message(
+                    if revert {
+                        "Will revert to default preset when game exits"
+                    } else {
+                        "Will keep game preset after exit"
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.set_status_message(format!("Game mode error: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn set_game_mode_default_preset(
+        &mut self,
+        preset_index: u8,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.set_game_mode_default_preset(preset_index) {
+            Ok(status) => {
+                self.game_status = status;
+                self.set_status_message(
+                    format!(
+                        "Exit revert preset set to {}",
+                        preset_short_name(preset_index)
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => self.set_status_message(format!("Game mode error: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn submit_game_rule_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_exe = self.game_exe_input.read(cx).value().to_string();
+        let norm_exe = normalize_exe_name(&raw_exe);
+        if norm_exe.is_empty() {
+            self.set_status_message("Enter or pick a game .exe first (e.g. cs2.exe)", cx);
+            return;
+        }
+        let saved_id = self.game_selected_saved_preset_id.clone();
+        let preset_idx = if saved_id.is_some() {
+            RAYS_PEQ_INDEX
+        } else if let Some(idx) = self.game_selected_preset {
+            idx
+        } else {
+            self.set_status_message("Choose an EQ preset to assign to this game first", cx);
+            return;
+        };
+        let raw_display = self.game_display_input.read(cx).value().to_string();
+        let display_name = derive_display_name(&norm_exe, &raw_display);
+        let target_label = saved_id
+            .as_deref()
+            .and_then(|id| self.saved_preset_title(id))
+            .map(|t| format!("★ {t}"))
+            .unwrap_or_else(|| preset_short_name(preset_idx).to_string());
+
+        match self.backend.upsert_game_rule_with_saved(
+            &norm_exe,
+            &display_name,
+            preset_idx,
+            saved_id,
+            true,
+        ) {
+            Ok(status) => {
+                self.game_status = status;
+                self.game_exe_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.game_display_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.game_selected_preset = None;
+                self.game_selected_saved_preset_id = None;
+                self.set_status_message(
+                    format!("Assigned: {display_name} ({norm_exe}) → {target_label}"),
+                    cx,
+                );
+            }
+            Err(err) => self.set_status_message(format!("Rule save failed: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn toggle_game_rule(
+        &mut self,
+        exe_name: &str,
+        display_name: &str,
+        preset_index: u8,
+        saved_preset_id: Option<String>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.upsert_game_rule_with_saved(
+            exe_name,
+            display_name,
+            preset_index,
+            saved_preset_id,
+            enabled,
+        ) {
+            Ok(status) => {
+                self.game_status = status;
+                self.set_status_message(
+                    format!(
+                        "{display_name}: {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => self.set_status_message(format!("Rule update failed: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn quick_fill_game(
+        &mut self,
+        exe_name: &str,
+        display_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_exe_input
+            .update(cx, |s, cx| s.set_value(exe_name.to_string(), window, cx));
+        self.game_display_input.update(cx, |s, cx| {
+            s.set_value(display_name.to_string(), window, cx)
+        });
+        self.set_status_message(
+            format!("Selected {display_name} — now pick an EQ preset and click Assign Rule"),
+            cx,
+        );
+    }
+
+    pub(crate) fn load_rule_into_form(
+        &mut self,
+        exe_name: &str,
+        display_name: &str,
+        preset_index: u8,
+        saved_preset_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_exe_input
+            .update(cx, |s, cx| s.set_value(exe_name.to_string(), window, cx));
+        self.game_display_input.update(cx, |s, cx| {
+            s.set_value(display_name.to_string(), window, cx)
+        });
+        self.game_selected_preset = if saved_preset_id.is_some() {
+            None
+        } else {
+            Some(preset_index)
+        };
+        self.game_selected_saved_preset_id = saved_preset_id;
+        self.set_status_message(format!("Loaded {exe_name} into editor"), cx);
+    }
+
+    pub(crate) fn delete_game_rule(&mut self, exe_name: &str, cx: &mut Context<Self>) {
+        match self.backend.remove_game_rule(exe_name) {
+            Ok(status) => {
+                self.game_status = status;
+                self.set_status_message(format!("Removed rule: {exe_name}"), cx);
+            }
+            Err(err) => self.set_status_message(format!("Delete failed: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn reset_game_rules(&mut self, cx: &mut Context<Self>) {
+        match self.backend.reset_game_rules() {
+            Ok(status) => {
+                self.game_status = status;
+                self.set_status_message("Cleared all game rules", cx);
+            }
+            Err(err) => self.set_status_message(format!("Clear failed: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn toggle_running_exe_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_picker_open = !self.game_picker_open;
+        if self.game_picker_open {
+            self.game_picker_open_gen = self.game_picker_open_gen.wrapping_add(1);
+            self.refresh_running_exes(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_running_exes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.game_picker_loading {
+            return;
+        }
+        self.game_picker_loading = true;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let list = cx
+                .background_executor()
+                .spawn(async move { backend.list_running_exes() })
+                .await;
+
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.game_picker_loading = false;
+                view.running_exes = list;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_running_exe(
+        &mut self,
+        exe: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_exe_input
+            .update(cx, |s, cx| s.set_value(exe.to_string(), window, cx));
+        self.set_status_message(format!("Selected {exe}"), cx);
+    }
+
+    // --- Settings & Live Tray Icon Editor actions ---
+
+    pub(crate) fn set_autostart_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match self.backend.set_autostart_enabled(enabled) {
+            Ok(actual) => {
+                self.autostart_enabled = actual;
+                self.set_status_message(
+                    if actual {
+                        "Start with Windows (Minimized) enabled"
+                    } else {
+                        "Start with Windows disabled"
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.set_status_message(format!("Autostart error: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn set_lightweight_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let actual = self.backend.set_lightweight_mode(enabled);
+        self.lightweight_mode = actual;
+        self.set_status_message(
+            if actual {
+                "Lightweight Mode on: closing window hides to tray"
+            } else {
+                "Lightweight Mode off: closing window exits app"
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_icon_shape(&mut self, shape: IconShape, cx: &mut Context<Self>) {
+        self.icon_spec.shape = shape;
+        self.icon_preview = render_custom_icon(&self.icon_spec, 64);
+        cx.notify();
+    }
+
+    pub(crate) fn set_icon_glyph(&mut self, glyph: IconGlyph, cx: &mut Context<Self>) {
+        self.icon_spec.glyph = glyph;
+        self.icon_preview = render_custom_icon(&self.icon_spec, 64);
+        cx.notify();
+    }
+
+    pub(crate) fn set_icon_color(&mut self, color_rgb: [u8; 3], cx: &mut Context<Self>) {
+        self.icon_spec.color_rgb = color_rgb;
+        self.icon_preview = render_custom_icon(&self.icon_spec, 64);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_custom_tray_icon(&mut self, cx: &mut Context<Self>) {
+        let img = render_custom_icon(&self.icon_spec, 64);
+        match self.backend.save_custom_icon(&img) {
+            Ok(()) => {
+                self.icon_preview = img.clone();
+                if let Some(tx) = &self.tray_icon_tx {
+                    let _ = tx.send(img);
+                }
+                self.set_status_message("Custom tray icon saved & applied", cx);
+            }
+            Err(err) => {
+                self.set_status_message(format!("Failed to save tray icon: {err}"), cx);
+            }
+        }
+    }
+
+    pub(crate) fn reset_tray_icon(&mut self, cx: &mut Context<Self>) {
+        match self.backend.reset_custom_icon() {
+            Ok(default_img) => {
+                self.icon_preview = default_img.clone();
+                if let Some(tx) = &self.tray_icon_tx {
+                    let _ = tx.send(default_img);
+                }
+                self.set_status_message("Restored default MOONDROP crescent tray icon", cx);
+            }
+            Err(err) => {
+                self.set_status_message(format!("Failed to reset tray icon: {err}"), cx);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        let next = !self.sidebar_collapsed;
+        self.sidebar_collapsed = self.backend.set_sidebar_collapsed(next);
+        self.sidebar_toggle_gen = self.sidebar_toggle_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn open_web_hub_backup(&self) {
+        if let Some(tx) = &self.open_backup_webview_tx {
+            let _ = tx.send(());
+        }
+    }
+
+    /// 1Terminal-inspired 40px integrated top bar on `#0b0c0e` canvas with native Windows
+    /// `WindowControlArea::Drag / Min / Max / Close` hit-testing.
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.strings();
+        let status = &self.device_status;
+        let connected = status.connected;
+        let busy = self.busy;
+        let sidebar_collapsed = self.sidebar_collapsed;
+        let is_maximized = window.is_maximized();
+        let active_tab = self.active_tab;
+        let current_lang = self.language;
+
+        let detected_game = self
+            .game_status
+            .detected_game_name
+            .clone()
+            .or_else(|| self.game_status.detected_exe.clone());
+
+        let device_pill_text = if connected {
+            format!("{} · FW {}", status.product_name, status.firmware_version)
+        } else {
+            s.offline_local_mode.to_string()
+        };
+
+        div()
+            .w_full()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .bg(rgb(palette::BG_APP))
+            .pl(px(8.0))
+            .flex()
+            .items_center()
+            // Left cluster (outside Drag region so clicks always route to GPUI)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        // Sidebar collapse toggle button (28×28)
+                        div()
+                            .id("topbar-sidebar-toggle")
+                            .size(px(28.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(palette::BG_TOPBAR_CONTROL))
+                            .border_1()
+                            .border_color(if sidebar_collapsed {
+                                rgba(palette::ACCENT_BORDER)
+                            } else {
+                                rgb(palette::BORDER_PANEL)
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| {
+                                s.bg(rgb(palette::BG_HOVER))
+                                    .border_color(rgb(palette::BORDER))
+                            })
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.toggle_sidebar_collapsed(cx);
+                            }))
+                            .child(
+                                div().size(px(14.0)).child(
+                                    canvas(
+                                        |_b, _w, _cx| (),
+                                        move |bounds: Bounds<Pixels>, _s, window, _cx| {
+                                            paint_sidebar_toggle_icon(
+                                                bounds,
+                                                sidebar_collapsed,
+                                                if sidebar_collapsed {
+                                                    palette::ACCENT
+                                                } else {
+                                                    palette::TEXT_SECONDARY
+                                                },
+                                                window,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                            ),
+                    )
+                    .child(
+                        // Device / Environment status capsule pill
+                        div()
+                            .id("topbar-device-pill")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(palette::BG_TOPBAR_CONTROL))
+                            .border_1()
+                            .border_color(rgb(palette::BORDER_PANEL))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .hover(|s| {
+                                s.bg(rgb(palette::BG_HOVER))
+                                    .border_color(rgb(palette::BORDER))
+                            })
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.refresh_all(window, cx);
+                            }))
+                            .child(if connected {
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(99.0))
+                                    .bg(rgb(palette::SUCCESS))
+                                    .with_animation(
+                                        "topbar-conn-dot-breath",
+                                        motion::breath_animation(),
+                                        |d, phase| d.opacity(motion::sine_breath(phase, 0.55, 1.0)),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(99.0))
+                                    .bg(rgb(palette::TEXT_MUTED))
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .max_w(px(200.0))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(if connected {
+                                        rgb(palette::TEXT_PRIMARY)
+                                    } else {
+                                        rgb(palette::TEXT_SECONDARY)
+                                    })
+                                    .child(device_pill_text),
+                            )
+                            .when_some(detected_game, |pill, game_name| {
+                                pill.child(
+                                    div()
+                                        .max_w(px(110.0))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(99.0))
+                                        .bg(rgba(0x2dd48f22))
+                                        .border_1()
+                                        .border_color(rgba(0x2dd48f55))
+                                        .truncate()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette::SUCCESS))
+                                        .child(game_name),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(palette::TEXT_MUTED))
+                                    .child("⌄"),
+                            ),
+                    ),
+            )
+            // Center: Page icon + title inside native WindowControlArea::Drag region
+            .child(
+                div()
+                    .id("topbar-drag-center")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(7.0))
+                    .child(
+                        div().size(px(14.0)).flex_shrink_0().child(
+                            canvas(
+                                |_b, _w, _cx| (),
+                                move |bounds: Bounds<Pixels>, _s, window, _cx| {
+                                    paint_rail_icon(
+                                        bounds,
+                                        active_tab,
+                                        palette::TEXT_SECONDARY,
+                                        window,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(rgb(palette::TEXT_PRIMARY))
+                            .child(active_tab.localized_label(s)),
+                    ),
+            )
+            // Right cluster: Quick language switcher + Refresh icon button + native Windows caption controls
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("topbar-lang-btn")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .mr(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(palette::BG_TOPBAR_CONTROL))
+                            .border_1()
+                            .border_color(rgb(palette::BORDER_PANEL))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(rgb(palette::TEXT_SECONDARY))
+                            .hover(|st| {
+                                st.bg(rgb(palette::BG_HOVER))
+                                    .border_color(rgba(palette::ACCENT_BORDER))
+                                    .text_color(rgb(palette::ACCENT))
+                            })
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.set_language(current_lang.next(), window, cx);
+                            }))
+                            .child(current_lang.short_code()),
+                    )
+                    .child(
+                        div()
+                            .id("topbar-refresh-btn")
+                            .size(px(28.0))
+                            .mr(px(6.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!busy, |el| {
+                                el.hover(|s| s.bg(rgb(palette::BG_TILE)))
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        if this.active_tab == NavTab::Community {
+                                            let page = this.community_page.page_index.max(1);
+                                            this.fetch_community_page(page, window, cx);
+                                        } else {
+                                            this.refresh_all(window, cx);
+                                        }
+                                    }))
+                            })
+                            .when(busy, |el| el.opacity(0.65))
+                            .child(
+                                div().size(px(14.0)).child(
+                                    canvas(
+                                        |_b, _w, _cx| (),
+                                        move |bounds: Bounds<Pixels>, _s, window, _cx| {
+                                            paint_refresh_icon(
+                                                bounds,
+                                                if busy {
+                                                    palette::ACCENT
+                                                } else {
+                                                    palette::TEXT_SECONDARY
+                                                },
+                                                window,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                            ),
+                    )
+                    .child(render_window_caption_button(
+                        "win-caption-min",
+                        WindowControlArea::Min,
+                        CaptionKind::Minimize,
+                    ))
+                    .child(render_window_caption_button(
+                        "win-caption-max",
+                        WindowControlArea::Max,
+                        if is_maximized {
+                            CaptionKind::Restore
+                        } else {
+                            CaptionKind::Maximize
+                        },
+                    ))
+                    .child(render_window_caption_button(
+                        "win-caption-close",
+                        WindowControlArea::Close,
+                        CaptionKind::Close,
+                    )),
+            )
+    }
+
+    /// 1Terminal-style floating left navigation card (`204px` wide, `12px` radius, `#121316` surface,
+    /// `1px #1e2026` border): brand badge, primary nav, Quick Access / Pinned panel, and Settings footer.
+    fn render_floating_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const TOP_TABS: [NavTab; 4] = [
+            NavTab::Presets,
+            NavTab::Peq,
+            NavTab::Community,
+            NavTab::GameMode,
+        ];
+        let s = self.strings();
+        let active_tab = self.active_tab;
+        let settings_active = active_tab == NavTab::Settings;
+        let connected = self.device_status.connected;
+        let active_eq_index = self.device_status.active_eq_index;
+        let active_saved_id = self.active_saved_preset_id.as_deref();
+        let busy = self.busy;
+        let has_web_hub = self.open_backup_webview_tx.is_some();
+
+        // Gather live auto-game + up to 4 pinned favourites for Quick Access
+        let detected_game = self
+            .game_status
+            .detected_game_name
+            .clone()
+            .or_else(|| self.game_status.detected_exe.clone());
+        enum QuickAccessTarget {
+            Hardware(u8),
+            Saved { id: String, title: String },
+        }
+        struct QuickAccessItem {
+            label: String,
+            is_active: bool,
+            target: QuickAccessTarget,
+        }
+
+        let mut quick_items: Vec<QuickAccessItem> = Vec::new();
+        for fav_key in self.favorites.iter().take(4) {
+            if let Some(hw_idx) = parse_hardware_favorite_key(fav_key) {
+                if let Some(meta) = PRESETS.iter().find(|p| p.index == hw_idx) {
+                    let is_active = connected && active_eq_index == hw_idx;
+                    quick_items.push(QuickAccessItem {
+                        label: meta.title.to_string(),
+                        is_active,
+                        target: QuickAccessTarget::Hardware(hw_idx),
+                    });
+                }
+            } else if let Some(preset) = self
+                .saved_presets
+                .iter()
+                .chain(self.official_presets.iter())
+                .find(|p| p.id == *fav_key)
+            {
+                let is_active = connected
+                    && active_eq_index == RAYS_PEQ_INDEX
+                    && active_saved_id == Some(preset.id.as_str());
+                quick_items.push(QuickAccessItem {
+                    label: compact_preset_title(&preset.title),
+                    is_active,
+                    target: QuickAccessTarget::Saved {
+                        id: preset.id.clone(),
+                        title: preset.title.clone(),
+                    },
+                });
+            }
+        }
+        let has_quick_entries = detected_game.is_some() || !quick_items.is_empty();
+
+        let panel = div()
+            .w(px(204.0))
+            .flex_shrink_0()
+            .h_full()
+            .rounded(px(12.0))
+            .bg(rgb(palette::BG_PANEL))
+            .border_1()
+            .border_color(rgb(palette::BORDER_PANEL))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // Brand Header: Electric Cyan 28x28 rounded square + MOONDROP HUB
+            .child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .pt(px(14.0))
+                    .pb(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(rgb(palette::ACCENT))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div().size(px(16.0)).child(
+                                    canvas(
+                                        |_b, _w, _cx| (),
+                                        move |bounds: Bounds<Pixels>, _s, window, _cx| {
+                                            paint_brand_mark(bounds, palette::BG_APP, window);
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(rgb(palette::TEXT_PRIMARY))
+                                    .child("MOONDROP"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(rgb(palette::ACCENT))
+                                    .child("HUB"),
+                            ),
+                    ),
+            )
+            // Primary Navigation List
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .pb(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(TOP_TABS.into_iter().map(|tab| {
+                        let is_active = tab == active_tab;
+                        render_sidebar_nav_item(tab, is_active, None, s, cx)
+                    })),
+            )
+            // Hairline divider
+            .child(
+                div()
+                    .mx(px(12.0))
+                    .h(px(1.0))
+                    .flex_shrink_0()
+                    .bg(rgb(palette::BORDER_PANEL)),
+            )
+            // Middle Quick Access / Pinned Panel
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(rgb(palette::TEXT_MUTED))
+                                    .child(s.quick_access),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-quick-add")
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(palette::TEXT_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(palette::BG_TILE))
+                                            .text_color(rgb(palette::TEXT_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.switch_to_tab(NavTab::Community, window, cx);
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                    .when(!has_quick_entries, |col| {
+                        col.child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .px(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .text_center()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette::TEXT_MUTED))
+                                        .child(s.quick_access_empty),
+                                )
+                                .when(has_web_hub, |empty| {
+                                    empty.child(render_sidebar_web_hub_button(
+                                        "sidebar-open-web-hub-empty",
+                                        s.open_web_hub,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                    })
+                    .when(has_quick_entries, |col| {
+                        col.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .when_some(detected_game, |list, game_name| {
+                                    list.child(
+                                        div()
+                                            .id("sidebar-quick-active-game")
+                                            .w_full()
+                                            .h(px(30.0))
+                                            .px(px(8.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgba(0x2dd48f18))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .hover(|s| s.bg(rgba(0x2dd48f26)))
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.switch_to_tab(NavTab::GameMode, window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(palette::SUCCESS)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette::TEXT_PRIMARY))
+                                                    .child(game_name),
+                                            ),
+                                    )
+                                })
+                                .children(quick_items.into_iter().enumerate().map(
+                                    |(idx, item)| {
+                                        let is_active = item.is_active;
+                                        let label = item.label;
+                                        let target = item.target;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "sidebar-quick-item-{idx}"
+                                            )))
+                                            .w_full()
+                                            .h(px(30.0))
+                                            .px(px(8.0))
+                                            .rounded(px(7.0))
+                                            .bg(if is_active {
+                                                rgb(palette::BG_NAV_ACTIVE)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(connected && !busy, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(palette::BG_TILE)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, window, cx| match &target {
+                                                            QuickAccessTarget::Hardware(hw_idx) => {
+                                                                this.apply_preset(
+                                                                    *hw_idx, window, cx,
+                                                                );
+                                                            }
+                                                            QuickAccessTarget::Saved {
+                                                                id,
+                                                                title,
+                                                            } => {
+                                                                this.apply_saved_preset(
+                                                                    id.clone(),
+                                                                    title.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                            })
+                                            .when(!connected || busy, |el| el.opacity(0.65))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(99.0))
+                                                    .bg(if is_active {
+                                                        rgb(palette::ACCENT)
+                                                    } else {
+                                                        rgb(palette::TEXT_MUTED)
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(if is_active {
+                                                        rgb(palette::ACCENT)
+                                                    } else {
+                                                        rgb(palette::TEXT_SECONDARY)
+                                                    })
+                                                    .child(label),
+                                            )
+                                    },
+                                )),
+                        )
+                        .when(has_web_hub, |col| {
+                            col.child(div().pt(px(4.0)).w_full().flex().justify_center().child(
+                                render_sidebar_web_hub_button(
+                                    "sidebar-open-web-hub-list",
+                                    s.open_web_hub,
+                                    cx,
+                                ),
+                            ))
+                        })
+                    }),
+            )
+            // Bottom hairline divider
+            .child(
+                div()
+                    .mx(px(12.0))
+                    .h(px(1.0))
+                    .flex_shrink_0()
+                    .bg(rgb(palette::BORDER_PANEL)),
+            )
+            // Pinned Settings Footer (`Ctrl+,`)
+            .child(
+                div()
+                    .w_full()
+                    .p(px(8.0))
+                    .flex_shrink_0()
+                    .child(render_sidebar_nav_item(
+                        NavTab::Settings,
+                        settings_active,
+                        Some("Ctrl+,"),
+                        s,
+                        cx,
+                    )),
+            );
+
+        if self.sidebar_toggle_gen > 0 && !cx.reduce_motion() {
+            panel
+                .with_animation(
+                    ("sidebar-panel-enter", self.sidebar_toggle_gen),
+                    motion::enter_animation(motion::DURATION_MICRO),
+                    |el, t| el.opacity(t),
+                )
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        }
+    }
+
+    /// Persistent bottom floating `DAC Output Gain` dock bar (`40px` tall, `10px` radius,
+    /// `#121316` surface, `1px #1e2026` border) sitting `8px` below the dual panels.
+    fn render_bottom_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.strings();
+        let status = &self.device_status;
+        let connected = status.connected;
+        let busy = self.busy;
+        let gain_db = self.gain_preview_db;
+        let vid_pid = format_vid_pid(status.vendor_id, status.product_id);
+
+        div()
+            .w_full()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(palette::BG_PANEL))
+            .border_1()
+            .border_color(rgb(palette::BORDER_PANEL))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(rgb(palette::TEXT_SECONDARY))
+                            .child(s.dac_output_gain),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(100.0))
+                            .max_w(px(240.0))
+                            .child(Slider::new(&self.gain_slider).disabled(!connected || busy)),
+                    )
+                    .child({
+                        let from_db = self.gain_display_from_db;
+                        let glide_gen = self.gain_glide_gen;
+                        let base_badge = div()
+                            .flex_shrink_0()
+                            .w(px(64.0))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(palette::BG_TILE))
+                            .border_1()
+                            .border_color(if connected {
+                                rgba(palette::ACCENT_BORDER)
+                            } else {
+                                rgb(palette::BORDER)
+                            })
+                            .text_right()
+                            .text_size(px(11.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(if connected {
+                                rgb(palette::TEXT_PRIMARY)
+                            } else {
+                                rgb(palette::TEXT_MUTED)
+                            });
+                        if glide_gen == 0 {
+                            base_badge.child(format_db(gain_db)).into_any_element()
+                        } else {
+                            base_badge
+                                .with_animation(
+                                    ("dock-gain-glide", glide_gen),
+                                    motion::enter_animation(motion::DURATION_MICRO),
+                                    move |badge, t| {
+                                        let v = motion::lerp_f32(from_db, gain_db, t);
+                                        badge.child(format_db(v))
+                                    },
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(QUICK_GAIN_PRESETS_DB.into_iter().map(|target_db| {
+                                let is_selected = connected && (gain_db - target_db).abs() < 0.25;
+                                let label = if target_db == 0.0 {
+                                    "0 dB".to_string()
+                                } else {
+                                    format!("{target_db:.0}")
+                                };
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "dock-gain-{}",
+                                        target_db as i32
+                                    )))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .bg(if is_selected {
+                                        rgba(palette::ACCENT_SOFT)
+                                    } else {
+                                        rgb(palette::BG_TILE)
+                                    })
+                                    .border_color(if is_selected {
+                                        rgba(palette::ACCENT_BORDER_STRONG)
+                                    } else {
+                                        rgb(palette::BORDER)
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(if is_selected {
+                                        rgb(palette::ACCENT)
+                                    } else if connected {
+                                        rgb(palette::TEXT_SECONDARY)
+                                    } else {
+                                        rgb(palette::TEXT_MUTED)
+                                    })
+                                    .when(connected && !busy, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgb(palette::BG_HOVER))
+                                                    .text_color(rgb(palette::TEXT_PRIMARY))
+                                            })
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                                this.apply_global_gain(target_db, window, cx);
+                                            }))
+                                    })
+                                    .when(!connected || busy, |el| el.opacity(0.55))
+                                    .child(label)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette::TEXT_MUTED))
+                            .child(if connected {
+                                format!("USB {vid_pid}")
+                            } else {
+                                s.no_device.to_string()
+                            }),
+                    )
+                    .when(self.open_backup_webview_tx.is_some(), |row| {
+                        row.child(
+                            Button::new("open-backup-webview")
+                                .ghost()
+                                .xsmall()
+                                .label(s.web_hub_backup)
+                                .on_click(cx.listener(|this, _ev, _w, _cx| {
+                                    this.open_web_hub_backup();
+                                })),
+                        )
+                    }),
+            )
+    }
+}
+
+impl Render for MoondropAppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_content = match self.active_tab {
+            NavTab::Presets => {
+                presets_view::render_presets_view(self, window, cx).into_any_element()
+            }
+            NavTab::Peq => peq_view::render_peq_view(self, window, cx).into_any_element(),
+            NavTab::Community => {
+                community_view::render_community_view(self, window, cx).into_any_element()
+            }
+            NavTab::GameMode => {
+                game_mode_view::render_game_mode_view(self, window, cx).into_any_element()
+            }
+            NavTab::Settings => {
+                settings_view::render_settings_view(self, window, cx).into_any_element()
+            }
+        };
+
+        let tab_gen = self.tab_transition_gen;
+        let animated_content = if tab_gen == 0 {
+            // Rule (Page load): no entrance animation on initial load.
+            div().w_full().child(active_content).into_any_element()
+        } else {
+            div()
+                .relative()
+                .w_full()
+                .child(active_content)
+                .with_animation(
+                    ("tab-content-enter", tab_gen),
+                    motion::enter_animation(motion::DURATION_POPOVER),
+                    |el, t| el.opacity(t).top(px(motion::SLIDE_TAB_PX * (1.0 - t))),
+                )
+                .into_any_element()
+        };
+
+        let scroll_offset_y: f32 = self.main_scroll_handle.offset().y.into();
+        let header_shadow = motion::scroll_header_shadow_alpha(scroll_offset_y);
+
+        let scroll_inner = div()
+            .id("main-content-scroll-area")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.main_scroll_handle)
+            .lock_scroll_axis()
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .h_auto()
+                    .min_h_full()
+                    .on_scroll(cx.listener(|this, event, window, cx| {
+                        this.handle_main_scroll_wheel(event, window, cx);
+                    }))
+                    .child(animated_content),
+            );
+
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let mods = &event.keystroke.modifiers;
+                let primary_mod = mods.control || mods.platform;
+                let input_focused = this.is_any_text_input_focused(window, cx);
+                if let Some(action) = classify_shortcut(
+                    &event.keystroke.key,
+                    primary_mod,
+                    mods.shift,
+                    mods.alt,
+                    this.active_tab,
+                    input_focused,
+                ) {
+                    if matches!(
+                        action,
+                        ShortcutAction::SwitchTab(_)
+                            | ShortcutAction::Refresh
+                            | ShortcutAction::FocusSearch
+                            | ShortcutAction::Escape
+                    ) {
+                        cx.stop_propagation();
+                        this.handle_shortcut_action(action, window, cx);
+                    }
+                }
+            }))
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .flex()
+            .flex_col()
+            .bg(rgb(palette::BG_APP))
+            .text_color(rgb(palette::TEXT_PRIMARY))
+            .child(self.render_top_bar(window, cx))
+            .child(
+                // Padded outer shell (`8px` gutter, `8px` gaps) hosting dual floating panels + bottom dock
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(8.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_stretch()
+                            .gap(px(8.0))
+                            .when(!self.sidebar_collapsed, |row| {
+                                row.child(self.render_floating_sidebar(cx))
+                            })
+                            .child(
+                                // Right floating main content panel (`12px` radius, `#121316`, `1px #1e2026`)
+                                div()
+                                    .id("main-content-scroll")
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .rounded(px(12.0))
+                                    .bg(rgb(palette::BG_PANEL))
+                                    .border_1()
+                                    .border_color(rgb(palette::BORDER_PANEL))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        ScrollBounce::new(
+                                            "main-scroll-bounce",
+                                            &self.main_scroll_handle,
+                                            scroll_inner,
+                                        )
+                                        .enabled(!cx.reduce_motion()),
+                                    )
+                                    .vertical_scrollbar(&self.main_scroll_handle)
+                                    .when(header_shadow > 0.01, |el| {
+                                        let alpha = (header_shadow * 0.45).clamp(0.0, 0.45);
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .right_0()
+                                                .h(px(6.0))
+                                                .bg(gpui_kit::Rgba {
+                                                    r: 0.0,
+                                                    g: 0.0,
+                                                    b: 0.0,
+                                                    a: alpha,
+                                                }),
+                                        )
+                                    })
+                                    // Non-layout-shifting floating toast in bottom-right of main panel
+                                    .when_some(self.status_message.clone(), |el, msg| {
+                                        let is_error = self.status_is_error;
+                                        let is_exiting = self.status_exiting;
+                                        let seq = self.status_seq;
+                                        let toast = div()
+                                            .max_w(px(380.0))
+                                            .px(px(12.0))
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .text_size(px(11.5))
+                                            .truncate()
+                                            .when(is_error, |s| {
+                                                s.bg(rgba(0x2a1215f2))
+                                                    .border_color(rgba(0xef444488))
+                                                    .text_color(rgb(palette::DANGER))
+                                            })
+                                            .when(!is_error, |s| {
+                                                s.bg(rgba(0x191b1ff5))
+                                                    .border_color(rgba(palette::ACCENT_BORDER))
+                                                    .text_color(rgb(palette::TEXT_PRIMARY))
+                                            })
+                                            .child(msg);
+
+                                        let animated = if is_exiting {
+                                            toast
+                                                .relative()
+                                                .with_animation(
+                                                    ("status-pill-exit", seq),
+                                                    motion::enter_animation(
+                                                        motion::DURATION_TOAST_EXIT,
+                                                    ),
+                                                    |badge, t| {
+                                                        badge
+                                                            .opacity((1.0 - t).clamp(0.0, 1.0))
+                                                            .top(px(motion::SLIDE_PANEL_PX * t))
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        } else if is_error {
+                                            toast
+                                                .relative()
+                                                .with_animation(
+                                                    ("status-error-shake", seq),
+                                                    Animation::new(motion::DURATION_ERROR_SHAKE),
+                                                    |badge, t| {
+                                                        badge.left(px(
+                                                            motion::error_shake_offset_px(t),
+                                                        ))
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            toast
+                                                .relative()
+                                                .with_animation(
+                                                    ("status-pill-enter", seq),
+                                                    motion::enter_animation(motion::DURATION_PANEL),
+                                                    |badge, t| {
+                                                        badge.opacity(t).top(px(
+                                                            motion::SLIDE_PANEL_PX * (1.0 - t),
+                                                        ))
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        };
+
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .right(px(16.0))
+                                                .bottom(px(12.0))
+                                                .child(animated),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.render_bottom_dock(cx)),
+            )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptionKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn render_window_caption_button(
+    id: &'static str,
+    area: WindowControlArea,
+    kind: CaptionKind,
+) -> impl IntoElement {
+    let is_close = matches!(kind, CaptionKind::Close);
+    div()
+        .id(id)
+        .w(px(42.0))
+        .h_full()
+        .flex_shrink_0()
+        .window_control_area(area)
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| {
+            if is_close {
+                s.bg(rgb(palette::DANGER))
+            } else {
+                s.bg(rgb(palette::BG_TILE))
+            }
+        })
+        .child(
+            div().size(px(10.0)).child(
+                canvas(
+                    |_b, _w, _cx| (),
+                    move |bounds: Bounds<Pixels>, _s, window, _cx| {
+                        paint_caption_icon(bounds, kind, 0xd4d4d8, window);
+                    },
+                )
+                .size_full(),
+            ),
+        )
+}
+
+fn render_sidebar_nav_item(
+    tab: NavTab,
+    is_active: bool,
+    shortcut_hint: Option<&'static str>,
+    s: &'static Strings,
+    cx: &mut Context<MoondropAppView>,
+) -> impl IntoElement {
+    let icon_color = if is_active {
+        palette::ACCENT
+    } else {
+        palette::TEXT_SECONDARY
+    };
+
+    div()
+        .id(SharedString::from(format!("nav-tab-{:?}", tab)))
+        .w_full()
+        .h(px(34.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .when(is_active, |el| {
+            el.bg(rgb(palette::BG_NAV_ACTIVE))
+                .text_color(rgb(palette::ACCENT))
+        })
+        .when(!is_active, |el| {
+            el.bg(rgba(0x00000000))
+                .text_color(rgb(palette::TEXT_SECONDARY))
+                .hover(|s| {
+                    s.bg(rgb(palette::BG_TILE))
+                        .text_color(rgb(palette::TEXT_PRIMARY))
+                })
+        })
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            this.switch_to_tab(tab, window, cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .min_w_0()
+                .child(
+                    div().size(px(15.0)).flex_shrink_0().child(
+                        canvas(
+                            |_b, _w, _cx| (),
+                            move |bounds: Bounds<Pixels>, _s, window, _cx| {
+                                paint_rail_icon(bounds, tab, icon_color, window);
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(tab.localized_label(s)),
+                ),
+        )
+        .when_some(shortcut_hint, |row, hint| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(if is_active {
+                        rgb(palette::ACCENT)
+                    } else {
+                        rgb(palette::TEXT_MUTED)
+                    })
+                    .child(hint),
+            )
+        })
+}
+
+fn render_sidebar_web_hub_button(
+    id: &'static str,
+    label: &'static str,
+    cx: &mut Context<MoondropAppView>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(rgb(palette::BG_TILE))
+        .border_1()
+        .border_color(rgb(palette::BORDER))
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(rgb(palette::TEXT_PRIMARY))
+        .hover(|s| {
+            s.bg(rgb(palette::BG_HOVER))
+                .border_color(rgba(palette::ACCENT_BORDER))
+        })
+        .on_click(cx.listener(|this, _ev, _w, _cx| {
+            this.open_web_hub_backup();
+        }))
+        .child(label)
+}
+
+fn paint_brand_mark(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
+    let color = rgb(color_hex);
+
+    // Crisp 4-bar equalizer / soundwave emblem inside the cyan brand square
+    let bars = [
+        (0.18, 0.36, 0.64),
+        (0.39, 0.16, 0.84),
+        (0.61, 0.28, 0.72),
+        (0.82, 0.42, 0.58),
+    ];
+    for (x, y0, y1) in bars {
+        let mut pb = PathBuilder::stroke(px(2.1));
+        pb.move_to(p(x, y0));
+        pb.line_to(p(x, y1));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+fn paint_sidebar_toggle_icon(
+    bounds: Bounds<Pixels>,
+    collapsed: bool,
+    color_hex: u32,
+    window: &mut Window,
+) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
+    let color = rgb(color_hex);
+
+    let mut frame = PathBuilder::stroke(px(1.25));
+    frame.move_to(p(0.12, 0.16));
+    frame.line_to(p(0.88, 0.16));
+    frame.line_to(p(0.88, 0.84));
+    frame.line_to(p(0.12, 0.84));
+    frame.close();
+    if let Ok(path) = frame.build() {
+        window.paint_path(path, color);
+    }
+
+    let split_x = if collapsed { 0.32 } else { 0.40 };
+    let mut div_line = PathBuilder::stroke(px(1.25));
+    div_line.move_to(p(split_x, 0.16));
+    div_line.line_to(p(split_x, 0.84));
+    if let Ok(path) = div_line.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_refresh_icon(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
+    let color = rgb(color_hex);
+
+    // Clean 270-degree circular arc + arrowhead
+    let segs = 14usize;
+    let start_deg = -40.0_f32;
+    let sweep_deg = 275.0_f32;
+    let mut arc = PathBuilder::stroke(px(1.3));
+    for i in 0..=segs {
+        let deg = start_deg + sweep_deg * (i as f32 / segs as f32);
+        let rad = deg.to_radians();
+        let pt = p(0.50 + 0.34 * rad.cos(), 0.50 + 0.34 * rad.sin());
+        if i == 0 {
+            arc.move_to(pt);
+        } else {
+            arc.line_to(pt);
+        }
+    }
+    if let Ok(path) = arc.build() {
+        window.paint_path(path, color);
+    }
+
+    let mut arrow = PathBuilder::stroke(px(1.3));
+    arrow.move_to(p(0.64, 0.14));
+    arrow.line_to(p(0.80, 0.28));
+    arrow.line_to(p(0.62, 0.36));
+    if let Ok(path) = arrow.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_caption_icon(
+    bounds: Bounds<Pixels>,
+    kind: CaptionKind,
+    color_hex: u32,
+    window: &mut Window,
+) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
+    let color = rgb(color_hex);
+
+    match kind {
+        CaptionKind::Minimize => {
+            let mut pb = PathBuilder::stroke(px(1.15));
+            pb.move_to(p(0.05, 0.50));
+            pb.line_to(p(0.95, 0.50));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        CaptionKind::Maximize => {
+            let mut pb = PathBuilder::stroke(px(1.15));
+            pb.move_to(p(0.10, 0.10));
+            pb.line_to(p(0.90, 0.10));
+            pb.line_to(p(0.90, 0.90));
+            pb.line_to(p(0.10, 0.90));
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        CaptionKind::Restore => {
+            let mut front = PathBuilder::stroke(px(1.15));
+            front.move_to(p(0.08, 0.28));
+            front.line_to(p(0.72, 0.28));
+            front.line_to(p(0.72, 0.92));
+            front.line_to(p(0.08, 0.92));
+            front.close();
+            if let Ok(path) = front.build() {
+                window.paint_path(path, color);
+            }
+            let mut back = PathBuilder::stroke(px(1.15));
+            back.move_to(p(0.28, 0.28));
+            back.line_to(p(0.28, 0.08));
+            back.line_to(p(0.92, 0.08));
+            back.line_to(p(0.92, 0.72));
+            back.line_to(p(0.72, 0.72));
+            if let Ok(path) = back.build() {
+                window.paint_path(path, color);
+            }
+        }
+        CaptionKind::Close => {
+            let mut l1 = PathBuilder::stroke(px(1.2));
+            l1.move_to(p(0.12, 0.12));
+            l1.line_to(p(0.88, 0.88));
+            if let Ok(path) = l1.build() {
+                window.paint_path(path, color);
+            }
+            let mut l2 = PathBuilder::stroke(px(1.2));
+            l2.move_to(p(0.88, 0.12));
+            l2.line_to(p(0.12, 0.88));
+            if let Ok(path) = l2.build() {
+                window.paint_path(path, color);
+            }
+        }
+    }
+}
+
+fn paint_rail_icon(bounds: Bounds<Pixels>, tab: NavTab, color_hex: u32, window: &mut Window) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
+    let color = rgb(color_hex);
+
+    let stroke_poly = |pts: &[gpui_kit::Point<Pixels>], close: bool, window: &mut Window| {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut pb = PathBuilder::stroke(px(1.35));
+        pb.move_to(pts[0]);
+        for &pt in &pts[1..] {
+            pb.line_to(pt);
+        }
+        if close {
+            pb.close();
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    };
+
+    let stroke_rect = |x: f32, y: f32, rw: f32, rh: f32, window: &mut Window| {
+        stroke_poly(
+            &[p(x, y), p(x + rw, y), p(x + rw, y + rh), p(x, y + rh)],
+            true,
+            window,
+        );
+    };
+
+    let stroke_circle = |cx: f32, cy: f32, rx: f32, ry: f32, segs: usize, window: &mut Window| {
+        let pts: Vec<_> = (0..segs)
+            .map(|i| {
+                let a = std::f32::consts::TAU * (i as f32 / segs as f32);
+                p(cx + rx * a.cos(), cy + ry * a.sin())
+            })
+            .collect();
+        stroke_poly(&pts, true, window);
+    };
+
+    match tab {
+        NavTab::Presets => {
+            // Crisp 2x2 grid icon
+            stroke_rect(0.14, 0.14, 0.28, 0.28, window);
+            stroke_rect(0.58, 0.14, 0.28, 0.28, window);
+            stroke_rect(0.14, 0.58, 0.28, 0.28, window);
+            stroke_rect(0.58, 0.58, 0.28, 0.28, window);
+        }
+        NavTab::Peq => {
+            // Smooth acoustic EQ curve + calibrated baseline
+            let wave = [
+                p(0.10, 0.62),
+                p(0.24, 0.34),
+                p(0.38, 0.28),
+                p(0.52, 0.60),
+                p(0.68, 0.30),
+                p(0.80, 0.34),
+                p(0.92, 0.48),
+            ];
+            stroke_poly(&wave, false, window);
+            stroke_poly(&[p(0.10, 0.84), p(0.92, 0.84)], false, window);
+        }
+        NavTab::Community => {
+            // Minimalist globe icon
+            stroke_circle(0.50, 0.50, 0.38, 0.38, 20, window);
+            stroke_circle(0.50, 0.50, 0.17, 0.38, 16, window);
+            stroke_poly(&[p(0.14, 0.38), p(0.86, 0.38)], false, window);
+            stroke_poly(&[p(0.14, 0.62), p(0.86, 0.62)], false, window);
+        }
+        NavTab::GameMode => {
+            // Gamepad outline + D-pad + action dots
+            stroke_rect(0.10, 0.26, 0.80, 0.48, window);
+            stroke_poly(&[p(0.24, 0.50), p(0.42, 0.50)], false, window);
+            stroke_poly(&[p(0.33, 0.41), p(0.33, 0.59)], false, window);
+            stroke_circle(0.66, 0.45, 0.045, 0.045, 8, window);
+            stroke_circle(0.76, 0.55, 0.045, 0.045, 8, window);
+        }
+        NavTab::Settings => {
+            // Clean gear/sun center ring + 8 crisp radial spokes
+            stroke_circle(0.50, 0.50, 0.17, 0.17, 14, window);
+            for i in 0..8 {
+                let a = std::f32::consts::TAU * (i as f32 / 8.0);
+                stroke_poly(
+                    &[
+                        p(0.50 + 0.28 * a.cos(), 0.50 + 0.28 * a.sin()),
+                        p(0.50 + 0.41 * a.cos(), 0.50 + 0.41 * a.sin()),
+                    ],
+                    false,
+                    window,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_tab_metadata_covers_all_four_views() {
+        assert_eq!(NavTab::ALL.len(), 5);
+        assert_eq!(NavTab::Presets.label(), "Presets & Gain");
+        assert_eq!(NavTab::Peq.label(), "Parametric EQ");
+        assert_eq!(NavTab::Community.label(), "Community EQ");
+        assert_eq!(NavTab::GameMode.label(), "Auto Game Mode");
+        assert_eq!(NavTab::Settings.label(), "Settings & Icon");
+        for tab in NavTab::ALL {
+            assert!(!tab.short_badge().is_empty());
+            assert!(!tab.description().is_empty());
+        }
+    }
+
+    #[test]
+    fn classify_shortcut_routes_global_keys_without_hijacking_focused_inputs() {
+        // Ctrl+1..5 switches tabs even when an input is focused
+        assert_eq!(
+            classify_shortcut("1", true, false, false, NavTab::Settings, true),
+            Some(ShortcutAction::SwitchTab(NavTab::Presets))
+        );
+        assert_eq!(
+            classify_shortcut("2", true, false, false, NavTab::Presets, false),
+            Some(ShortcutAction::SwitchTab(NavTab::Peq))
+        );
+        assert_eq!(
+            classify_shortcut("5", true, false, false, NavTab::Presets, false),
+            Some(ShortcutAction::SwitchTab(NavTab::Settings))
+        );
+        // Ctrl+, / Cmd+, switches directly to Settings (matching 1Terminal)
+        assert_eq!(
+            classify_shortcut(",", true, false, false, NavTab::Presets, false),
+            Some(ShortcutAction::SwitchTab(NavTab::Settings))
+        );
+        assert_eq!(
+            classify_shortcut(",", true, false, false, NavTab::Peq, true),
+            Some(ShortcutAction::SwitchTab(NavTab::Settings))
+        );
+        // Plain comma without modifier must never trigger shortcut
+        assert_eq!(
+            classify_shortcut(",", false, false, false, NavTab::Presets, false),
+            None
+        );
+
+        // Refresh & Search
+        assert_eq!(
+            classify_shortcut("r", true, false, false, NavTab::Presets, false),
+            Some(ShortcutAction::Refresh)
+        );
+        assert_eq!(
+            classify_shortcut("f5", false, false, false, NavTab::Peq, false),
+            Some(ShortcutAction::Refresh)
+        );
+        assert_eq!(
+            classify_shortcut("f", true, false, false, NavTab::Presets, false),
+            Some(ShortcutAction::FocusSearch)
+        );
+
+        // PEQ Undo / Redo / A/B Compare
+        assert_eq!(
+            classify_shortcut("z", true, false, false, NavTab::Peq, false),
+            Some(ShortcutAction::UndoPeq)
+        );
+        assert_eq!(
+            classify_shortcut("z", true, true, false, NavTab::Peq, false),
+            Some(ShortcutAction::RedoPeq)
+        );
+        assert_eq!(
+            classify_shortcut("y", true, false, false, NavTab::Peq, false),
+            Some(ShortcutAction::RedoPeq)
+        );
+        assert_eq!(
+            classify_shortcut("b", false, false, false, NavTab::Peq, false),
+            Some(ShortcutAction::TogglePeqAb)
+        );
+        assert_eq!(
+            classify_shortcut("b", true, false, false, NavTab::Peq, true),
+            Some(ShortcutAction::TogglePeqAb)
+        );
+
+        // Never hijack Undo/Redo or plain 'B' while typing inside an Input
+        assert_eq!(
+            classify_shortcut("z", true, false, false, NavTab::Peq, true),
+            None
+        );
+        assert_eq!(
+            classify_shortcut("y", true, false, false, NavTab::Peq, true),
+            None
+        );
+        assert_eq!(
+            classify_shortcut("b", false, false, false, NavTab::Peq, true),
+            None
+        );
+        // PEQ shortcuts stay scoped to PEQ tab
+        assert_eq!(
+            classify_shortcut("z", true, false, false, NavTab::Presets, false),
+            None
+        );
+        assert_eq!(
+            classify_shortcut("escape", false, false, false, NavTab::Presets, true),
+            Some(ShortcutAction::Escape)
+        );
+    }
+}

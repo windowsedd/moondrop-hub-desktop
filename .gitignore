@@ -1,8 +1,7 @@
 # Build outputs & dependencies
+target/
+src-gpui/target/
 node_modules/
-dist/
-src-tauri/target/
-src-tauri/gen/
 
 # Temporary logs & OS files
 *.log

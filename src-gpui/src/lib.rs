@@ -1,0 +1,14 @@
+pub mod autostart;
+pub mod backup;
+pub mod community;
+pub mod error;
+pub mod game_detector;
+pub mod hid;
+pub mod i18n;
+pub mod icon;
+pub mod paths;
+pub mod peq;
+pub mod saved_presets;
+pub mod state;
+pub mod tray;
+pub mod ui;

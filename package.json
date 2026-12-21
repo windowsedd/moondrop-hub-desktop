@@ -1,13 +1,13 @@
 {
   "name": "moondrop-hub-desktop",
-  "version": "1.6.5",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "MOONDROP Hub Desktop (Rust + Tauri v2) with native OS USB-HID support for Moondrop Rays and audio devices",
+  "description": "MOONDROP Hub Desktop (Rust + GPUI) with native OS USB-HID support for Moondrop Rays and audio devices",
   "scripts": {
-    "prepare-frontend": "node scripts/prepare-frontend.mjs",
-    "test": "node --test tests/prepare-frontend.test.mjs",
-    "build": "node scripts/prepare-frontend.mjs && cargo build --manifest-path src-tauri/Cargo.toml --release",
-    "build:installer": "npx --yes @tauri-apps/cli@2 build"
+    "dev": "cargo run --manifest-path src-gpui/Cargo.toml",
+    "test": "cargo test --manifest-path src-gpui/Cargo.toml",
+    "lint": "cargo clippy --manifest-path src-gpui/Cargo.toml --all-targets -- -D warnings",
+    "build": "cargo build --manifest-path src-gpui/Cargo.toml --release"
   }
 }
