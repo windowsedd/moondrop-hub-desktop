@@ -358,6 +358,84 @@ fn default_backup_directory() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Identifies each independently smooth-scrolled container inside `MoondropAppView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollTarget {
+    Main,
+    QuickAccess,
+    GameRules,
+    RunningExes,
+}
+
+/// Converts a `0xRRGGBB` hex literal and normalized `alpha ∈ [0.0, 1.0]` into `gpui_kit::Rgba`.
+pub(crate) fn rgb_with_alpha(rgb_hex: u32, alpha: f32) -> gpui_kit::Rgba {
+    gpui_kit::Rgba {
+        r: ((rgb_hex >> 16) & 0xFF) as f32 / 255.0,
+        g: ((rgb_hex >> 8) & 0xFF) as f32 / 255.0,
+        b: (rgb_hex & 0xFF) as f32 / 255.0,
+        a: alpha.clamp(0.0, 1.0),
+    }
+}
+
+/// Renders soft multi-stop top and bottom edge feather overlays inside a `relative()` scroll
+/// container. Strictly non-interactive (no `.id()`, `.on_click()`, or `.occlude()`), so pointer
+/// clicks, hovers, and wheel gestures pass straight through to cards and buttons underneath.
+pub(crate) fn render_scroll_edge_feathers(
+    offset_y: f32,
+    max_y: f32,
+    base_rgb: u32,
+    edge_rgb: u32,
+    compact: bool,
+) -> impl IntoElement {
+    let (top_alpha, bottom_alpha) = motion::scroll_edge_shadow_alphas(offset_y, max_y);
+    let heights: [f32; 4] = if compact {
+        [3.0, 4.0, 4.0, 5.0]
+    } else {
+        [4.0, 5.0, 5.0, 6.0]
+    };
+    let opacities: [f32; 4] = [0.90, 0.60, 0.30, 0.10];
+
+    div()
+        .absolute()
+        .inset_0()
+        .when(top_alpha > 0.01, |overlay| {
+            overlay.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .children((0..4).map(|i| {
+                        let color = if i == 0 { edge_rgb } else { base_rgb };
+                        div()
+                            .w_full()
+                            .h(px(heights[i]))
+                            .bg(rgb_with_alpha(color, opacities[i] * top_alpha))
+                    })),
+            )
+        })
+        .when(bottom_alpha > 0.01, |overlay| {
+            overlay.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .children((0..4).rev().map(|i| {
+                        let color = if i == 0 { edge_rgb } else { base_rgb };
+                        div()
+                            .w_full()
+                            .h(px(heights[i]))
+                            .bg(rgb_with_alpha(color, opacities[i] * bottom_alpha))
+                    })),
+            )
+        })
+}
+
 /// Visual accent tone for the unified sliding segmented control capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SegmentedTone {
@@ -613,6 +691,14 @@ pub struct MoondropAppView {
     pub(crate) icon_preview: RgbaImage,
     pub(crate) main_scroll_handle: ScrollHandle,
     pub(crate) main_smooth_scroll: motion::SmoothScrollState,
+    pub(crate) back_to_top_visible: bool,
+    pub(crate) back_to_top_anim_gen: u64,
+    pub(crate) quick_access_scroll_handle: ScrollHandle,
+    pub(crate) quick_access_smooth_scroll: motion::SmoothScrollState,
+    pub(crate) game_rules_scroll_handle: ScrollHandle,
+    pub(crate) game_rules_smooth_scroll: motion::SmoothScrollState,
+    pub(crate) running_exes_scroll_handle: ScrollHandle,
+    pub(crate) running_exes_smooth_scroll: motion::SmoothScrollState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -922,6 +1008,14 @@ impl MoondropAppView {
             icon_preview,
             main_scroll_handle: ScrollHandle::default(),
             main_smooth_scroll: motion::SmoothScrollState::default(),
+            back_to_top_visible: false,
+            back_to_top_anim_gen: 0,
+            quick_access_scroll_handle: ScrollHandle::default(),
+            quick_access_smooth_scroll: motion::SmoothScrollState::default(),
+            game_rules_scroll_handle: ScrollHandle::default(),
+            game_rules_smooth_scroll: motion::SmoothScrollState::default(),
+            running_exes_scroll_handle: ScrollHandle::default(),
+            running_exes_smooth_scroll: motion::SmoothScrollState::default(),
             _subscriptions: vec![
                 gain_sub,
                 presets_search_sub,
@@ -1616,6 +1710,9 @@ impl MoondropAppView {
             self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
             self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
             self.main_smooth_scroll.reset();
+            self.back_to_top_visible = false;
+            self.game_rules_smooth_scroll.reset();
+            self.running_exes_smooth_scroll.reset();
             if tab == NavTab::Community && !self.community_loaded_once {
                 self.fetch_community_page(1, window, cx);
             } else {
@@ -1624,8 +1721,33 @@ impl MoondropAppView {
         }
     }
 
-    fn handle_main_scroll_wheel(
+    fn scroll_pair_mut(
         &mut self,
+        target: ScrollTarget,
+    ) -> (&ScrollHandle, &mut motion::SmoothScrollState, f32) {
+        match target {
+            ScrollTarget::Main => (&self.main_scroll_handle, &mut self.main_smooth_scroll, 1.15),
+            ScrollTarget::QuickAccess => (
+                &self.quick_access_scroll_handle,
+                &mut self.quick_access_smooth_scroll,
+                1.05,
+            ),
+            ScrollTarget::GameRules => (
+                &self.game_rules_scroll_handle,
+                &mut self.game_rules_smooth_scroll,
+                1.08,
+            ),
+            ScrollTarget::RunningExes => (
+                &self.running_exes_scroll_handle,
+                &mut self.running_exes_smooth_scroll,
+                1.05,
+            ),
+        }
+    }
+
+    pub(crate) fn handle_scroll_wheel_for(
+        &mut self,
+        target: ScrollTarget,
         event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1635,46 +1757,77 @@ impl MoondropAppView {
         }
         let line_height = window.line_height();
         let delta_y: f32 = event.delta.pixel_delta(line_height).y.into();
-        let current_y: f32 = self.main_scroll_handle.offset().y.into();
-        let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
+        let (handle, state, wheel_scale) = self.scroll_pair_mut(target);
+        let current_y: f32 = handle.offset().y.into();
+        let max_y: f32 = handle.max_offset().y.into();
         if max_y <= 0.5 {
             return;
         }
+        // For nested secondary lists, let wheel events bubble to the main page once already
+        // resting at the scroll boundary in the requested direction.
+        if target != ScrollTarget::Main {
+            let can_scroll_in_dir =
+                (delta_y < 0.0 && current_y > -max_y + 0.5) || (delta_y > 0.0 && current_y < -0.5);
+            if !can_scroll_in_dir && !state.animating {
+                return;
+            }
+        }
         cx.stop_propagation();
-        let started = self
-            .main_smooth_scroll
-            .push_wheel_delta(current_y, max_y, delta_y * 1.15);
+        let started = state.push_wheel_delta(current_y, max_y, delta_y * wheel_scale);
         if started {
-            self.schedule_main_scroll_frame(window, cx);
+            self.schedule_scroll_frame(target, window, cx);
         }
     }
 
-    fn schedule_main_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_scroll_frame(
+        &mut self,
+        target: ScrollTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let weak = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
                 let now = std::time::Instant::now();
-                let dt = this
-                    .main_smooth_scroll
+                let (handle, state, _) = this.scroll_pair_mut(target);
+                let dt = state
                     .last_tick
                     .map(|t| now.saturating_duration_since(t).as_secs_f32())
                     .unwrap_or(1.0 / 60.0);
-                this.main_smooth_scroll.last_tick = Some(now);
+                state.last_tick = Some(now);
 
-                let offset = this.main_scroll_handle.offset();
+                let offset = handle.offset();
                 let current_y: f32 = offset.y.into();
-                let max_y: f32 = this.main_scroll_handle.max_offset().y.into();
+                let max_y: f32 = handle.max_offset().y.into();
 
-                if let Some(next_y) = this.main_smooth_scroll.step(current_y, max_y, dt) {
-                    this.main_scroll_handle
-                        .set_offset(point(offset.x, px(next_y)));
+                if let Some(next_y) = state.step(current_y, max_y, dt) {
+                    let still_animating = state.animating;
+                    handle.set_offset(point(offset.x, px(next_y)));
                     cx.notify();
-                    if this.main_smooth_scroll.animating {
-                        this.schedule_main_scroll_frame(window, cx);
+                    if still_animating {
+                        this.schedule_scroll_frame(target, window, cx);
                     }
                 }
             });
         });
+    }
+
+    /// Smoothly glides the main content panel back to `y = 0` (or jumps immediately when
+    /// reduced motion is enabled).
+    pub(crate) fn scroll_main_to_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offset = self.main_scroll_handle.offset();
+        let current_y: f32 = offset.y.into();
+        let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
+        if cx.reduce_motion() {
+            self.main_smooth_scroll.reset();
+            self.main_scroll_handle.set_offset(point(offset.x, px(0.0)));
+            self.back_to_top_visible = false;
+            cx.notify();
+            return;
+        }
+        if self.main_smooth_scroll.scroll_to(current_y, max_y, 0.0) {
+            self.schedule_scroll_frame(ScrollTarget::Main, window, cx);
+        }
     }
 
     pub(crate) fn sync_global_gain_slider(
@@ -2796,6 +2949,7 @@ impl MoondropAppView {
         self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
         self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.main_smooth_scroll.reset();
+        self.back_to_top_visible = false;
         let msg = if let Some(db) = auto_pre {
             format!(
                 "Loaded \"{}\" into PEQ editor (Auto Pre-Gain {db:.1} dB)",
@@ -3785,132 +3939,174 @@ impl MoondropAppView {
                         )
                     })
                     .when(has_quick_entries, |col| {
+                        let qa_offset_y: f32 = self.quick_access_scroll_handle.offset().y.into();
+                        let qa_max_y: f32 = self.quick_access_scroll_handle.max_offset().y.into();
+                        let quick_list = div()
+                            .w_full()
+                            .flex_none()
+                            .h_auto()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .on_scroll(cx.listener(|this, event, window, cx| {
+                                this.handle_scroll_wheel_for(
+                                    ScrollTarget::QuickAccess,
+                                    event,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .when_some(detected_game, |list, game_name| {
+                                list.child(
+                                    div()
+                                        .id("sidebar-quick-active-game")
+                                        .w_full()
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(7.0))
+                                        .bg(rgba(0x2dd48f18))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .hover(|s| s.bg(rgba(0x2dd48f26)))
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.switch_to_tab(NavTab::GameMode, window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(99.0))
+                                                .bg(rgb(palette::SUCCESS)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(rgb(palette::TEXT_PRIMARY))
+                                                .child(game_name),
+                                        ),
+                                )
+                            })
+                            .children(quick_items.into_iter().enumerate().map(|(idx, item)| {
+                                let is_active = item.is_active;
+                                let label = item.label;
+                                let target = item.target;
+                                div()
+                                    .id(SharedString::from(format!("sidebar-quick-item-{idx}")))
+                                    .w_full()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(if is_active {
+                                        rgb(palette::BG_NAV_ACTIVE)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .when(connected && !busy, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(rgb(palette::BG_TILE)))
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                                match &target {
+                                                    QuickAccessTarget::Hardware(hw_idx) => {
+                                                        this.apply_preset(*hw_idx, window, cx);
+                                                    }
+                                                    QuickAccessTarget::Saved { id, title } => {
+                                                        this.apply_saved_preset(
+                                                            id.clone(),
+                                                            title.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }))
+                                    })
+                                    .when(!connected || busy, |el| el.opacity(0.65))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div().size(px(6.0)).flex_shrink_0().rounded(px(99.0)).bg(
+                                            if is_active {
+                                                rgb(palette::ACCENT)
+                                            } else {
+                                                rgb(palette::TEXT_MUTED)
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(if is_active {
+                                                rgb(palette::ACCENT)
+                                            } else {
+                                                rgb(palette::TEXT_SECONDARY)
+                                            })
+                                            .child(label),
+                                    )
+                            }));
+
+                        let quick_scroll_inner = div()
+                            .id("sidebar-quick-access-scroll-area")
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.quick_access_scroll_handle)
+                            .lock_scroll_axis()
+                            .child(quick_list);
+
                         col.child(
                             div()
+                                .id("sidebar-quick-access-scroll")
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
-                                .when_some(detected_game, |list, game_name| {
-                                    list.child(
-                                        div()
-                                            .id("sidebar-quick-active-game")
-                                            .w_full()
-                                            .h(px(30.0))
-                                            .px(px(8.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgba(0x2dd48f18))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .hover(|s| s.bg(rgba(0x2dd48f26)))
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.switch_to_tab(NavTab::GameMode, window, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(99.0))
-                                                    .bg(rgb(palette::SUCCESS)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(rgb(palette::TEXT_PRIMARY))
-                                                    .child(game_name),
-                                            ),
+                                .child(
+                                    ScrollBounce::new(
+                                        "sidebar-quick-scroll-bounce",
+                                        &self.quick_access_scroll_handle,
+                                        quick_scroll_inner,
                                     )
-                                })
-                                .children(quick_items.into_iter().enumerate().map(
-                                    |(idx, item)| {
-                                        let is_active = item.is_active;
-                                        let label = item.label;
-                                        let target = item.target;
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "sidebar-quick-item-{idx}"
-                                            )))
-                                            .w_full()
-                                            .h(px(30.0))
-                                            .px(px(8.0))
-                                            .rounded(px(7.0))
-                                            .bg(if is_active {
-                                                rgb(palette::BG_NAV_ACTIVE)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .when(connected && !busy, |el| {
-                                                el.cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(palette::BG_TILE)))
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev, window, cx| match &target {
-                                                            QuickAccessTarget::Hardware(hw_idx) => {
-                                                                this.apply_preset(
-                                                                    *hw_idx, window, cx,
-                                                                );
-                                                            }
-                                                            QuickAccessTarget::Saved {
-                                                                id,
-                                                                title,
-                                                            } => {
-                                                                this.apply_saved_preset(
-                                                                    id.clone(),
-                                                                    title.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ))
-                                            })
-                                            .when(!connected || busy, |el| el.opacity(0.65))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(99.0))
-                                                    .bg(if is_active {
-                                                        rgb(palette::ACCENT)
-                                                    } else {
-                                                        rgb(palette::TEXT_MUTED)
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(if is_active {
-                                                        rgb(palette::ACCENT)
-                                                    } else {
-                                                        rgb(palette::TEXT_SECONDARY)
-                                                    })
-                                                    .child(label),
-                                            )
-                                    },
-                                )),
+                                    .enabled(!cx.reduce_motion()),
+                                )
+                                .child(render_scroll_edge_feathers(
+                                    qa_offset_y,
+                                    qa_max_y,
+                                    palette::BG_PANEL,
+                                    palette::BG_APP,
+                                    true,
+                                ))
+                                .vertical_scrollbar(&self.quick_access_scroll_handle),
                         )
                         .when(has_web_hub, |col| {
-                            col.child(div().pt(px(4.0)).w_full().flex().justify_center().child(
-                                render_sidebar_web_hub_button(
-                                    "sidebar-open-web-hub-list",
-                                    s.open_web_hub,
-                                    cx,
-                                ),
-                            ))
+                            col.child(
+                                div()
+                                    .pt(px(4.0))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(render_sidebar_web_hub_button(
+                                        "sidebar-open-web-hub-list",
+                                        s.open_web_hub,
+                                        cx,
+                                    )),
+                            )
                         })
                     }),
             )
@@ -4175,7 +4371,19 @@ impl Render for MoondropAppView {
         };
 
         let scroll_offset_y: f32 = self.main_scroll_handle.offset().y.into();
-        let header_shadow = motion::scroll_header_shadow_alpha(scroll_offset_y);
+        let scroll_max_y: f32 = self.main_scroll_handle.max_offset().y.into();
+        let show_back_to_top = motion::should_show_back_to_top(scroll_offset_y, scroll_max_y);
+        if show_back_to_top && !self.back_to_top_visible {
+            self.back_to_top_anim_gen = self.back_to_top_anim_gen.wrapping_add(1);
+        }
+        self.back_to_top_visible = show_back_to_top;
+        let back_to_top_anim_gen = self.back_to_top_anim_gen;
+        let back_to_top_label = self.strings().back_to_top;
+        let back_to_top_bottom_target = if self.status_message.is_some() {
+            54.0_f32
+        } else {
+            14.0_f32
+        };
 
         let scroll_inner = div()
             .id("main-content-scroll-area")
@@ -4192,7 +4400,7 @@ impl Render for MoondropAppView {
                     .h_auto()
                     .min_h_full()
                     .on_scroll(cx.listener(|this, event, window, cx| {
-                        this.handle_main_scroll_wheel(event, window, cx);
+                        this.handle_scroll_wheel_for(ScrollTarget::Main, event, window, cx);
                     }))
                     .child(animated_content),
             );
@@ -4273,22 +4481,86 @@ impl Render for MoondropAppView {
                                         )
                                         .enabled(!cx.reduce_motion()),
                                     )
+                                    .child(render_scroll_edge_feathers(
+                                        scroll_offset_y,
+                                        scroll_max_y,
+                                        palette::BG_PANEL,
+                                        palette::BG_APP,
+                                        false,
+                                    ))
                                     .vertical_scrollbar(&self.main_scroll_handle)
-                                    .when(header_shadow > 0.01, |el| {
-                                        let alpha = (header_shadow * 0.45).clamp(0.0, 0.45);
+                                    // Floating "Back to Top" pill (appears past 260px, cleanly avoids Toast & Gain dock)
+                                    .when(show_back_to_top, |el| {
+                                        let pill = div()
+                                            .id("main-back-to-top-btn")
+                                            .relative()
+                                            .occlude()
+                                            .h(px(30.0))
+                                            .pl(px(9.0))
+                                            .pr(px(11.0))
+                                            .rounded(px(99.0))
+                                            .bg(rgba(0x191b1ff5))
+                                            .border_1()
+                                            .border_color(rgb(0x2a2e38))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(rgb(palette::TEXT_PRIMARY))
+                                            .hover(|s| {
+                                                s.bg(rgb(palette::BG_HOVER))
+                                                    .border_color(rgba(
+                                                        palette::ACCENT_BORDER_STRONG,
+                                                    ))
+                                                    .text_color(rgb(palette::ACCENT))
+                                            })
+                                            .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                cx.stop_propagation();
+                                                this.scroll_main_to_top(window, cx);
+                                            }))
+                                            .child(
+                                                div().size(px(12.0)).flex_shrink_0().child(
+                                                    canvas(
+                                                        |_b, _w, _cx| (),
+                                                        move |bounds: Bounds<Pixels>,
+                                                              _s,
+                                                              window,
+                                                              _cx| {
+                                                            paint_arrow_up_icon(
+                                                                bounds,
+                                                                palette::ACCENT,
+                                                                window,
+                                                            );
+                                                        },
+                                                    )
+                                                    .size_full(),
+                                                ),
+                                            )
+                                            .child(back_to_top_label)
+                                            .with_animation(
+                                                ("main-back-to-top-enter", back_to_top_anim_gen),
+                                                motion::enter_animation(motion::DURATION_MICRO),
+                                                |btn, t| {
+                                                    btn.opacity(t).top(px(
+                                                        motion::SLIDE_BACK_TO_TOP_PX * (1.0 - t),
+                                                    ))
+                                                },
+                                            );
+
                                         el.child(
                                             div()
                                                 .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(6.0))
-                                                .bg(gpui_kit::Rgba {
-                                                    r: 0.0,
-                                                    g: 0.0,
-                                                    b: 0.0,
-                                                    a: alpha,
-                                                }),
+                                                .right(px(18.0))
+                                                .with_spring(
+                                                    "main-back-to-top-bottom",
+                                                    SpringAnimation::new(motion::SPRING_SNAP)
+                                                        .to(back_to_top_bottom_target),
+                                                    |wrap, bottom_px| wrap.bottom(px(bottom_px)),
+                                                )
+                                                .child(pill),
                                         )
                                     })
                                     // Non-layout-shifting floating toast in bottom-right of main panel
@@ -4549,6 +4821,30 @@ fn render_sidebar_web_hub_button(
             this.open_web_hub_backup();
         }))
         .child(label)
+}
+
+fn paint_arrow_up_icon(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
+    let color = rgb(color_hex);
+
+    let mut stem = PathBuilder::stroke(px(1.5));
+    stem.move_to(p(0.50, 0.84));
+    stem.line_to(p(0.50, 0.20));
+    if let Ok(path) = stem.build() {
+        window.paint_path(path, color);
+    }
+
+    let mut head = PathBuilder::stroke(px(1.5));
+    head.move_to(p(0.22, 0.46));
+    head.line_to(p(0.50, 0.18));
+    head.line_to(p(0.78, 0.46));
+    if let Ok(path) = head.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn paint_brand_mark(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {

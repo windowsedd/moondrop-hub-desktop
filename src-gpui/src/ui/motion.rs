@@ -37,6 +37,15 @@ pub const SLIDE_PANEL_PX: f32 = 6.0;
 /// Subtle micro-slide distance (px) for top summary stat card value updates.
 pub const SLIDE_STAT_PX: f32 = 4.0;
 
+/// Scroll distance (px) past which the floating Back-to-Top pill appears on long pages.
+pub const BACK_TO_TOP_THRESHOLD_PX: f32 = 260.0;
+
+/// Subtle micro-lift distance (px) for the floating Back-to-Top pill entrance.
+pub const SLIDE_BACK_TO_TOP_PX: f32 = 4.0;
+
+/// Scroll distance (px) over which top/bottom soft edge feather masks ramp `0.0 -> 1.0`.
+pub const SCROLL_EDGE_FEATHER_RAMP_PX: f32 = 28.0;
+
 /// Floating left sidebar expanded width (px).
 pub const SIDEBAR_WIDTH_PX: f32 = 204.0;
 
@@ -417,17 +426,47 @@ pub fn scroll_header_shadow_alpha(scroll_offset_y: f32) -> f32 {
     ((-scroll_offset_y) / 24.0).clamp(0.0, 1.0)
 }
 
-/// Critically-damped exponential smooth-scroll controller for discrete Windows mouse-wheel ticks.
+/// Computes `(top_alpha, bottom_alpha)` in `0.0..=1.0` for soft top/bottom edge feather masks
+/// on a vertical scrollable container (`offset_y ∈ [-max_y, 0.0]`, `max_y >= 0.0`).
 ///
-/// GPUI scroll offsets are `<= 0.0` (top = `0.0`, bottom = `-max_y`). This controller accumulates
-/// wheel deltas into `target_y` and glides smoothly each animation frame without overshoot, while
-/// yielding immediately if the user drags the scrollbar thumb manually.
+/// - `top_alpha` ramps `0.0 -> 1.0` over the first `28px` scrolled away from top.
+/// - `bottom_alpha` ramps `0.0 -> 1.0` based on remaining scrollable distance below `(max_y + offset_y) / 28.0`.
+/// - Returns `(0.0, 0.0)` for non-scrollable (`max_y <= 0.5`) or non-finite inputs.
+pub fn scroll_edge_shadow_alphas(offset_y: f32, max_y: f32) -> (f32, f32) {
+    if !offset_y.is_finite() || !max_y.is_finite() || max_y <= 0.5 {
+        return (0.0, 0.0);
+    }
+    let clamped_offset = offset_y.clamp(-max_y, 0.0);
+    let top_alpha = ((-clamped_offset) / SCROLL_EDGE_FEATHER_RAMP_PX).clamp(0.0, 1.0);
+    let bottom_alpha = ((max_y + clamped_offset) / SCROLL_EDGE_FEATHER_RAMP_PX).clamp(0.0, 1.0);
+    (top_alpha, bottom_alpha)
+}
+
+/// Returns `true` when the floating Back-to-Top pill should be visible (`-offset_y > 260px`
+/// on a genuinely scrollable page).
+pub fn should_show_back_to_top(offset_y: f32, max_y: f32) -> bool {
+    offset_y.is_finite()
+        && max_y.is_finite()
+        && max_y > 0.5
+        && (-offset_y) > BACK_TO_TOP_THRESHOLD_PX
+}
+
+/// Critically-damped exponential smooth-scroll controller for discrete Windows mouse-wheel ticks
+/// and programmatic glides (`scroll_to`).
+///
+/// GPUI scroll offsets are `<= 0.0` (top = `0.0`, bottom = `-max_y`). Consecutive same-direction
+/// wheel ticks arriving within `150ms` smoothly ramp a bounded momentum boost (`1.0x -> 1.65x`),
+/// resetting immediately on direction reversal, a pause > `180ms`, `scroll_to`, `reset`, or
+/// manual scrollbar drag.
 #[derive(Debug, Clone)]
 pub struct SmoothScrollState {
     pub target_y: f32,
     pub last_driven_y: f32,
     pub animating: bool,
     pub last_tick: Option<Instant>,
+    pub last_wheel_at: Option<Instant>,
+    pub last_wheel_dir: i8,
+    pub momentum_streak: u8,
 }
 
 impl Default for SmoothScrollState {
@@ -437,6 +476,9 @@ impl Default for SmoothScrollState {
             last_driven_y: 0.0,
             animating: false,
             last_tick: None,
+            last_wheel_at: None,
+            last_wheel_dir: 0,
+            momentum_streak: 0,
         }
     }
 }
@@ -446,38 +488,148 @@ impl SmoothScrollState {
     const DAMPING_RATE: f32 = 14.5;
     /// Snap-to-target epsilon (px) so animations stop cleanly without endless sub-pixel redraws.
     const SETTLE_EPSILON_PX: f32 = 0.4;
+    /// Consecutive same-direction wheel ticks within this window ramp momentum smoothly.
+    const WHEEL_STREAK_WINDOW: Duration = Duration::from_millis(150);
+    /// Pauses longer than this reset momentum streak back to `1.0x`.
+    const WHEEL_RESET_PAUSE: Duration = Duration::from_millis(180);
+    /// Maximum streak count (`5 * 0.13 = +0.65` -> `1.65x` cap).
+    const MAX_MOMENTUM_STREAK: u8 = 5;
+    /// Per-streak boost increment.
+    const MOMENTUM_STEP: f32 = 0.13;
+    /// Hard upper cap on extra momentum boost (`1.0 + 0.65 = 1.65x`).
+    const MAX_MOMENTUM_BOOST: f32 = 0.65;
 
-    /// Resets scroll state cleanly (e.g. when switching tabs).
+    /// Resets scroll state cleanly (e.g. when switching tabs or on reduced-motion jump).
     pub fn reset(&mut self) {
         self.target_y = 0.0;
         self.last_driven_y = 0.0;
         self.animating = false;
         self.last_tick = None;
+        self.last_wheel_at = None;
+        self.last_wheel_dir = 0;
+        self.momentum_streak = 0;
+    }
+
+    /// Clears only the wheel momentum tracking fields without stopping an active glide.
+    fn clear_wheel_momentum(&mut self) {
+        self.last_wheel_at = None;
+        self.last_wheel_dir = 0;
+        self.momentum_streak = 0;
+    }
+
+    /// Current bounded momentum multiplier in `1.0..=1.65` for continuous wheel ticks.
+    pub fn momentum_multiplier(&self) -> f32 {
+        1.0 + (self.momentum_streak as f32 * Self::MOMENTUM_STEP).min(Self::MAX_MOMENTUM_BOOST)
     }
 
     /// Accumulates a wheel delta (in px; negative scrolls down, positive scrolls up)
-    /// against the current scroll offset `current_y ∈ [-max_y, 0.0]`.
+    /// against the current scroll offset `current_y ∈ [-max_y, 0.0]` using `Instant::now()`.
+    /// Returns `true` if a new frame loop should be scheduled.
     pub fn push_wheel_delta(&mut self, current_y: f32, max_y: f32, delta_px: f32) -> bool {
+        self.push_wheel_delta_at(current_y, max_y, delta_px, Instant::now())
+    }
+
+    /// Deterministic version of `push_wheel_delta` accepting an explicit timestamp `now`
+    /// for repeatable unit testing without sleeps.
+    pub fn push_wheel_delta_at(
+        &mut self,
+        current_y: f32,
+        max_y: f32,
+        delta_px: f32,
+        now: Instant,
+    ) -> bool {
+        if !current_y.is_finite() || !max_y.is_finite() || !delta_px.is_finite() {
+            return false;
+        }
         let clamped_max = max_y.max(0.0);
-        if clamped_max <= 0.5 || !delta_px.is_finite() || delta_px.abs() < 0.01 {
+        if clamped_max <= 0.5 || delta_px.abs() < 0.01 {
             return false;
         }
 
+        let dir: i8 = if delta_px < 0.0 { -1 } else { 1 };
+        let clamped_current = current_y.clamp(-clamped_max, 0.0);
+
         // If idle or the user manually dragged the scrollbar thumb, sync target to actual offset.
-        if !self.animating || (current_y - self.last_driven_y).abs() > 2.5 {
-            self.target_y = current_y.clamp(-clamped_max, 0.0);
-            self.last_driven_y = current_y;
+        let manual_drag = self.animating && (current_y - self.last_driven_y).abs() > 2.5;
+        if !self.animating || manual_drag {
+            self.target_y = clamped_current;
+            self.last_driven_y = clamped_current;
+            if manual_drag {
+                self.momentum_streak = 0;
+            }
         }
 
-        let next_target = (self.target_y + delta_px).clamp(-clamped_max, 0.0);
-        if (next_target - current_y).abs() < Self::SETTLE_EPSILON_PX {
+        let reversed_dir = self.last_wheel_dir != 0 && self.last_wheel_dir != dir;
+        let opposite_to_glide =
+            self.animating && ((self.target_y - clamped_current) * delta_px < -1.0);
+        if reversed_dir || opposite_to_glide {
+            // Reversing mid-glide immediately clears streak and turns around from current_y.
+            self.momentum_streak = 0;
+            self.target_y = clamped_current;
+            self.last_driven_y = clamped_current;
+        } else if let Some(prev_at) = self.last_wheel_at {
+            let elapsed = now.saturating_duration_since(prev_at);
+            if elapsed > Self::WHEEL_RESET_PAUSE {
+                self.momentum_streak = 0;
+            } else if elapsed <= Self::WHEEL_STREAK_WINDOW && self.last_wheel_dir == dir {
+                self.momentum_streak = self
+                    .momentum_streak
+                    .saturating_add(1)
+                    .min(Self::MAX_MOMENTUM_STREAK);
+            }
+        } else {
+            self.momentum_streak = 0;
+        }
+
+        self.last_wheel_at = Some(now);
+        self.last_wheel_dir = dir;
+
+        let boosted_delta = delta_px * self.momentum_multiplier();
+        let next_target = (self.target_y + boosted_delta).clamp(-clamped_max, 0.0);
+        if (next_target - clamped_current).abs() < Self::SETTLE_EPSILON_PX {
             self.target_y = next_target;
+            if self.animating {
+                self.animating = false;
+                self.last_tick = None;
+            }
             return false;
         }
 
         self.target_y = next_target;
-        self.last_tick = Some(Instant::now());
         let was_animating = self.animating;
+        if !was_animating {
+            self.last_tick = Some(now);
+        }
+        self.animating = true;
+        !was_animating
+    }
+
+    /// Starts (or retargets) a smooth critically-damped programmatic glide from `current_y`
+    /// to clamped `target_y` (e.g. `0.0` for Back-to-Top), clearing any active wheel momentum.
+    /// Returns `true` if a new frame loop should be scheduled.
+    pub fn scroll_to(&mut self, current_y: f32, max_y: f32, target_y: f32) -> bool {
+        self.clear_wheel_momentum();
+        if !current_y.is_finite() || !max_y.is_finite() || !target_y.is_finite() {
+            return false;
+        }
+        let clamped_max = max_y.max(0.0);
+        let clamped_current = current_y.clamp(-clamped_max, 0.0);
+        let clamped_target = target_y.clamp(-clamped_max, 0.0);
+
+        if (clamped_target - clamped_current).abs() <= Self::SETTLE_EPSILON_PX {
+            self.target_y = clamped_target;
+            self.last_driven_y = clamped_current;
+            self.animating = false;
+            self.last_tick = None;
+            return false;
+        }
+
+        self.target_y = clamped_target;
+        self.last_driven_y = clamped_current;
+        let was_animating = self.animating;
+        if !was_animating {
+            self.last_tick = Some(Instant::now());
+        }
         self.animating = true;
         !was_animating
     }
@@ -497,6 +649,7 @@ impl SmoothScrollState {
             self.last_driven_y = current_y;
             self.animating = false;
             self.last_tick = None;
+            self.clear_wheel_momentum();
             return None;
         }
 
@@ -727,6 +880,126 @@ mod tests {
         assert!((scroll_header_shadow_alpha(-12.0) - 0.5).abs() < 1e-5);
         assert_eq!(scroll_header_shadow_alpha(-80.0), 1.0);
         assert_eq!(scroll_header_shadow_alpha(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn smooth_scroll_wheel_momentum_ramps_caps_and_resets_on_reversal_or_pause() {
+        let mut sc = SmoothScrollState::default();
+        let t0 = Instant::now();
+
+        // First tick starts at 1.0x
+        assert!(sc.push_wheel_delta_at(0.0, 2000.0, -100.0, t0));
+        assert_eq!(sc.momentum_streak, 0);
+        assert!((sc.momentum_multiplier() - 1.0).abs() < 1e-5);
+        assert!((sc.target_y - (-100.0)).abs() < 1e-4);
+
+        // Rapid same-direction ticks (<150ms apart) ramp up smoothly and cap at 1.65x
+        let mut prev_mult = sc.momentum_multiplier();
+        for i in 1..=8u64 {
+            let ti = t0 + Duration::from_millis(i * 45);
+            assert!(!sc.push_wheel_delta_at(0.0, 2000.0, -100.0, ti));
+            let mult = sc.momentum_multiplier();
+            assert!(mult >= prev_mult - 1e-5);
+            assert!(mult <= 1.65 + 1e-5);
+            prev_mult = mult;
+        }
+        assert_eq!(sc.momentum_streak, 5);
+        assert!((sc.momentum_multiplier() - 1.65).abs() < 1e-5);
+
+        // Direction reversal immediately resets streak to 0 (1.0x) and turns around from current_y
+        let t_rev = t0 + Duration::from_millis(8 * 45 + 40);
+        sc.last_driven_y = -400.0;
+        sc.push_wheel_delta_at(-400.0, 2000.0, 100.0, t_rev);
+        assert_eq!(sc.momentum_streak, 0);
+        assert!((sc.momentum_multiplier() - 1.0).abs() < 1e-5);
+        assert!((sc.target_y - (-300.0)).abs() < 1e-4);
+
+        // Ramp streak again, then pause > 180ms -> resets streak cleanly to 0 (1.0x)
+        let t_ramp1 = t_rev + Duration::from_millis(50);
+        sc.push_wheel_delta_at(-400.0, 2000.0, 50.0, t_ramp1);
+        assert_eq!(sc.momentum_streak, 1);
+
+        let t_paused = t_ramp1 + Duration::from_millis(220);
+        sc.push_wheel_delta_at(-400.0, 2000.0, 50.0, t_paused);
+        assert_eq!(sc.momentum_streak, 0);
+        assert!((sc.momentum_multiplier() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smooth_scroll_to_glides_cleanly_to_top_and_yields_to_manual_drag() {
+        let mut sc = SmoothScrollState::default();
+        let t0 = Instant::now();
+        // Prime a wheel momentum streak first; scroll_to must clear it
+        sc.push_wheel_delta_at(-300.0, 1000.0, -80.0, t0);
+        sc.push_wheel_delta_at(-300.0, 1000.0, -80.0, t0 + Duration::from_millis(40));
+        assert!(sc.momentum_streak > 0);
+
+        // Programmatic glide from -500.0 back to 0.0
+        sc.reset();
+        assert!(sc.scroll_to(-500.0, 1000.0, 0.0));
+        assert_eq!(sc.momentum_streak, 0);
+        assert_eq!(sc.target_y, 0.0);
+
+        let mut y = -500.0;
+        let mut steps = 0;
+        while let Some(next_y) = sc.step(y, 1000.0, 1.0 / 60.0) {
+            assert!(next_y >= y && next_y <= 0.0, "no overshoot past y=0");
+            y = next_y;
+            steps += 1;
+            if !sc.animating {
+                break;
+            }
+            assert!(steps < 120, "scroll_to(0.0) should settle smoothly");
+        }
+        assert!(y.abs() < 0.5);
+        assert!(!sc.animating);
+
+        // Already at target -> no animation needed
+        assert!(!sc.scroll_to(0.0, 1000.0, 0.0));
+
+        // Manual scrollbar drag interrupts programmatic scroll_to cleanly
+        assert!(sc.scroll_to(-500.0, 1000.0, 0.0));
+        let first = sc.step(-500.0, 1000.0, 1.0 / 60.0).unwrap();
+        assert!(first > -500.0);
+        // Simulate user grabbing thumb and pulling it to -650.0
+        assert_eq!(sc.step(-650.0, 1000.0, 1.0 / 60.0), None);
+        assert!(!sc.animating);
+    }
+
+    #[test]
+    fn scroll_edge_shadow_alphas_handles_top_middle_bottom_non_scrollable_and_nan() {
+        // At top of scrollable container: top=0, bottom=1
+        assert_eq!(scroll_edge_shadow_alphas(0.0, 500.0), (0.0, 1.0));
+
+        // Mid-ramp near top (-14px of 28px ramp): top=0.5, bottom=1.0
+        let (top_near, bot_near) = scroll_edge_shadow_alphas(-14.0, 500.0);
+        assert!((top_near - 0.5).abs() < 1e-5);
+        assert!((bot_near - 1.0).abs() < 1e-5);
+
+        // Middle of container: both 1.0
+        assert_eq!(scroll_edge_shadow_alphas(-250.0, 500.0), (1.0, 1.0));
+
+        // Near bottom (-486px of 500px -> 14px remaining): top=1.0, bottom=0.5
+        let (top_end, bot_end) = scroll_edge_shadow_alphas(-486.0, 500.0);
+        assert!((top_end - 1.0).abs() < 1e-5);
+        assert!((bot_end - 0.5).abs() < 1e-5);
+
+        // At bottom: top=1.0, bottom=0.0
+        assert_eq!(scroll_edge_shadow_alphas(-500.0, 500.0), (1.0, 0.0));
+
+        // Non-scrollable and NaN/non-finite inputs -> (0.0, 0.0)
+        assert_eq!(scroll_edge_shadow_alphas(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(scroll_edge_shadow_alphas(0.0, 0.4), (0.0, 0.0));
+        assert_eq!(scroll_edge_shadow_alphas(f32::NAN, 500.0), (0.0, 0.0));
+        assert_eq!(scroll_edge_shadow_alphas(-100.0, f32::NAN), (0.0, 0.0));
+        assert_eq!(scroll_edge_shadow_alphas(f32::INFINITY, 500.0), (0.0, 0.0));
+
+        // Back-to-Top threshold checks
+        assert!(!should_show_back_to_top(0.0, 600.0));
+        assert!(!should_show_back_to_top(-260.0, 600.0));
+        assert!(should_show_back_to_top(-261.0, 600.0));
+        assert!(!should_show_back_to_top(-300.0, 0.0));
+        assert!(!should_show_back_to_top(f32::NAN, 600.0));
     }
 
     #[test]

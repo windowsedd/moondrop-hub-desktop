@@ -31,7 +31,7 @@ use super::game_icons::{game_icon_for_preset, game_icon_for_rule, render_game_ic
 use super::game_mode_view::{derive_display_name, filter_running_exes, GAME_MODE_PRESET_ORDER};
 use super::presets_view::{clamp_global_gain_db, format_db, format_vid_pid, QUICK_GAIN_PRESETS_DB};
 use super::settings_view::{paint_rgba_preview, sanitize_badge_text, ACCENT_SWATCHES};
-use super::{apply_dark_theme, motion};
+use super::{apply_dark_theme, motion, render_scroll_edge_feathers};
 
 pub const POPOVER_WIDTH: f32 = 340.0;
 pub const POPOVER_HEIGHT: f32 = 520.0;
@@ -2629,8 +2629,10 @@ impl Render for TrayPopoverView {
                     ))
                 }
             })
-            // Scrollable active tab panel with smooth wheel glide & elastic edge bounce
+            // Scrollable active tab panel with smooth wheel glide, elastic bounce & soft edge feathers
             .child({
+                let tray_offset_y: f32 = self.tab_scroll_handle.offset().y.into();
+                let tray_max_y: f32 = self.tab_scroll_handle.max_offset().y.into();
                 let tray_scroll_inner = div()
                     .id("tray-tab-scroll-area")
                     .size_full()
@@ -2669,6 +2671,13 @@ impl Render for TrayPopoverView {
                         )
                         .enabled(!cx.reduce_motion()),
                     )
+                    .child(render_scroll_edge_feathers(
+                        tray_offset_y,
+                        tray_max_y,
+                        tray_palette::BG,
+                        tray_palette::BG,
+                        true,
+                    ))
                     .vertical_scrollbar(&self.tab_scroll_handle)
             })
             // Footer matching tray.html (Start with Windows, Lightweight mode, Open main window, Quit)

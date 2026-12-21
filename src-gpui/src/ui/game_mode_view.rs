@@ -1,3 +1,4 @@
+use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -5,8 +6,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, SpringAnimation,
-    StatefulInteractiveElement as _, Styled, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle, SharedString,
+    SpringAnimation, StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::game_detector::{normalize_exe_name, GameRule, KNOWN_GAME_CATALOG};
@@ -14,7 +15,7 @@ use crate::saved_presets::{compact_preset_title, SavedPreset};
 use crate::state::{preset_short_name, PRESETS};
 
 use super::game_icons::{game_icon_for_exe, game_icon_for_rule, render_game_icon};
-use super::{motion, palette, MoondropAppView};
+use super::{motion, palette, render_scroll_edge_feathers, MoondropAppView, ScrollTarget};
 
 /// Preset selector ordering tailored for Game Mode rule mapping (`FPS 1`, `FPS 2`, `Music`, `3A Cinema`, `Default`).
 pub const GAME_MODE_PRESET_ORDER: [u8; 5] = [3, 4, 1, 2, 0];
@@ -526,6 +527,7 @@ pub fn render_game_mode_view(
                             &filtered_running,
                             view.running_exes.len(),
                             picker_loading,
+                            &view.running_exes_scroll_handle,
                             s,
                             cx,
                         )),
@@ -599,59 +601,100 @@ pub fn render_game_mode_view(
                                         ),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let rules_offset_y: f32 =
+                                view.game_rules_scroll_handle.offset().y.into();
+                            let rules_max_y: f32 =
+                                view.game_rules_scroll_handle.max_offset().y.into();
                             div()
-                                .id("game-rules-scroll")
+                                .relative()
                                 .w_full()
-                                .max_h(px(340.0))
-                                .overflow_y_scrollbar()
-                                .scroll_bounce(true)
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .when(filtered_rules.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .w_full()
-                                            .px(px(16.0))
-                                            .py(px(22.0))
-                                            .rounded(px(8.0))
-                                            .bg(rgb(palette::BG_PANEL))
-                                            .border_1()
-                                            .border_color(rgb(palette::BORDER_PANEL))
-                                            .text_center()
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(palette::TEXT_MUTED))
-                                            .child(if total_rules == 0 {
-                                                s.game_rules_empty
-                                            } else {
-                                                s.game_rules_no_match
-                                            }),
-                                    )
-                                })
-                                .children(filtered_rules.into_iter().enumerate().map(
-                                    |(idx, rule)| {
-                                        let is_newly_added = view.game_rule_add_gen > 0
-                                            && view
-                                                .last_added_game_rule_exe
-                                                .as_deref()
-                                                .is_some_and(|e| {
-                                                    e.eq_ignore_ascii_case(&rule.exe_name)
-                                                });
-                                        render_game_rule_row(
-                                            idx,
-                                            rule,
-                                            &view.official_presets,
-                                            &view.saved_presets,
-                                            status.detected_exe.as_deref(),
-                                            is_newly_added,
-                                            view.game_rule_add_gen,
-                                            s,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                        ),
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("game-rules-scroll")
+                                        .w_full()
+                                        .max_h(px(340.0))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&view.game_rules_scroll_handle)
+                                        .lock_scroll_axis()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .on_scroll(cx.listener(
+                                                    |this, event, window, cx| {
+                                                        this.handle_scroll_wheel_for(
+                                                            ScrollTarget::GameRules,
+                                                            event,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .when(filtered_rules.is_empty(), |list| {
+                                                    list.child(
+                                                        div()
+                                                            .w_full()
+                                                            .px(px(16.0))
+                                                            .py(px(22.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(rgb(palette::BG_PANEL))
+                                                            .border_1()
+                                                            .border_color(rgb(
+                                                                palette::BORDER_PANEL,
+                                                            ))
+                                                            .text_center()
+                                                            .text_size(px(12.0))
+                                                            .text_color(rgb(palette::TEXT_MUTED))
+                                                            .child(if total_rules == 0 {
+                                                                s.game_rules_empty
+                                                            } else {
+                                                                s.game_rules_no_match
+                                                            }),
+                                                    )
+                                                })
+                                                .children(
+                                                    filtered_rules.into_iter().enumerate().map(
+                                                        |(idx, rule)| {
+                                                            let is_newly_added =
+                                                                view.game_rule_add_gen > 0
+                                                                    && view
+                                                                        .last_added_game_rule_exe
+                                                                        .as_deref()
+                                                                        .is_some_and(|e| {
+                                                                            e.eq_ignore_ascii_case(
+                                                                                &rule.exe_name,
+                                                                            )
+                                                                        });
+                                                            render_game_rule_row(
+                                                                idx,
+                                                                rule,
+                                                                &view.official_presets,
+                                                                &view.saved_presets,
+                                                                status.detected_exe.as_deref(),
+                                                                is_newly_added,
+                                                                view.game_rule_add_gen,
+                                                                s,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    ),
+                                                ),
+                                        ),
+                                )
+                                .child(render_scroll_edge_feathers(
+                                    rules_offset_y,
+                                    rules_max_y,
+                                    palette::BG_TILE,
+                                    palette::BG_PANEL,
+                                    true,
+                                ))
+                                .vertical_scrollbar(&view.game_rules_scroll_handle)
+                        }),
                 ),
         )
 }
@@ -730,10 +773,13 @@ fn render_running_exe_picker(
     exes: &[String],
     total_count: usize,
     loading: bool,
+    scroll_handle: &ScrollHandle,
     s: &'static crate::i18n::Strings,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
     let target = if open { 1.0_f32 } else { 0.0_f32 };
+    let run_offset_y: f32 = scroll_handle.offset().y.into();
+    let run_max_y: f32 = scroll_handle.max_offset().y.into();
     let inner = div()
         .w_full()
         .p(px(12.0))
@@ -773,57 +819,94 @@ fn render_running_exe_picker(
         )
         .child(
             div()
-                .id("running-exes-scroll")
+                .relative()
                 .w_full()
-                .max_h(px(136.0))
-                .overflow_y_scrollbar()
-                .scroll_bounce(true)
-                .flex()
-                .flex_wrap()
-                .gap(px(6.0))
-                .when(loading && exes.is_empty(), |el| {
-                    const CHIP_WIDTHS: [f32; 8] =
-                        [74.0, 102.0, 86.0, 118.0, 68.0, 96.0, 82.0, 108.0];
-                    el.children(CHIP_WIDTHS.into_iter().enumerate().map(|(idx, w)| {
-                        div().w(px(w)).h(px(24.0)).rounded(px(6.0)).with_animation(
-                            ("running-exe-skel", idx),
-                            motion::skeleton_animation(),
-                            move |chip, phase| chip.bg(motion::skeleton_shimmer_bg(phase, idx)),
-                        )
-                    }))
-                })
-                .when(exes.is_empty() && !loading, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(palette::TEXT_MUTED))
-                            .child(s.game_no_procs),
-                    )
-                })
-                .children(exes.iter().enumerate().map(|(idx, exe)| {
-                    let exe_click = exe.clone();
+                .overflow_hidden()
+                .child(
                     div()
-                        .id(SharedString::from(format!("running-exe-chip-{idx}")))
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(palette::BG_TILE))
-                        .border_1()
-                        .border_color(rgb(palette::BORDER))
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .text_color(rgb(palette::TEXT_PRIMARY))
-                        .hover(|s| {
-                            s.bg(rgba(palette::ACCENT_SOFT))
-                                .border_color(rgb(palette::ACCENT))
-                                .text_color(rgb(palette::ACCENT))
-                        })
-                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                            this.select_running_exe(&exe_click, window, cx);
-                        }))
-                        .child(exe.clone())
-                })),
+                        .id("running-exes-scroll")
+                        .w_full()
+                        .max_h(px(136.0))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll_handle)
+                        .lock_scroll_axis()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .on_scroll(cx.listener(|this, event, window, cx| {
+                                    this.handle_scroll_wheel_for(
+                                        ScrollTarget::RunningExes,
+                                        event,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .when(loading && exes.is_empty(), |el| {
+                                    const CHIP_WIDTHS: [f32; 8] =
+                                        [74.0, 102.0, 86.0, 118.0, 68.0, 96.0, 82.0, 108.0];
+                                    el.children(CHIP_WIDTHS.into_iter().enumerate().map(
+                                        |(idx, w)| {
+                                            div()
+                                                .w(px(w))
+                                                .h(px(24.0))
+                                                .rounded(px(6.0))
+                                                .with_animation(
+                                                    ("running-exe-skel", idx),
+                                                    motion::skeleton_animation(),
+                                                    move |chip, phase| {
+                                                        chip.bg(motion::skeleton_shimmer_bg(
+                                                            phase, idx,
+                                                        ))
+                                                    },
+                                                )
+                                        },
+                                    ))
+                                })
+                                .when(exes.is_empty() && !loading, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(palette::TEXT_MUTED))
+                                            .child(s.game_no_procs),
+                                    )
+                                })
+                                .children(exes.iter().enumerate().map(|(idx, exe)| {
+                                    let exe_click = exe.clone();
+                                    div()
+                                        .id(SharedString::from(format!("running-exe-chip-{idx}")))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(palette::BG_TILE))
+                                        .border_1()
+                                        .border_color(rgb(palette::BORDER))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette::TEXT_PRIMARY))
+                                        .hover(|s| {
+                                            s.bg(rgba(palette::ACCENT_SOFT))
+                                                .border_color(rgb(palette::ACCENT))
+                                                .text_color(rgb(palette::ACCENT))
+                                        })
+                                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            this.select_running_exe(&exe_click, window, cx);
+                                        }))
+                                        .child(exe.clone())
+                                })),
+                        ),
+                )
+                .child(render_scroll_edge_feathers(
+                    run_offset_y,
+                    run_max_y,
+                    palette::BG_PANEL,
+                    palette::BG_APP,
+                    true,
+                ))
+                .vertical_scrollbar(scroll_handle),
         );
 
     div().w_full().overflow_hidden().with_spring(

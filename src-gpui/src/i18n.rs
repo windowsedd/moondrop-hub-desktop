@@ -191,6 +191,7 @@ pub struct Strings {
     pub web_hub_backup: &'static str,
     pub dac_output_gain: &'static str,
     pub no_device: &'static str,
+    pub back_to_top: &'static str,
 
     // Presets (Home) View
     pub presets_title: &'static str,
@@ -453,6 +454,7 @@ pub static EN: Strings = Strings {
     web_hub_backup: "Web Hub Backup",
     dac_output_gain: "DAC Output Gain",
     no_device: "No device",
+    back_to_top: "Top",
 
     presets_title: "Presets",
     presets_search_placeholder: "Filter presets, games, or tags… (Ctrl+F)",
@@ -683,6 +685,7 @@ pub static ZH_HANS: Strings = Strings {
     web_hub_backup: "网页版备用",
     dac_output_gain: "DAC 输出增益",
     no_device: "未连接设备",
+    back_to_top: "返回顶部",
 
     presets_title: "预设",
     presets_search_placeholder: "搜索预设、游戏或标签… (Ctrl+F)",
@@ -915,6 +918,7 @@ pub static ZH_HANT: Strings = Strings {
     web_hub_backup: "網頁版備用",
     dac_output_gain: "DAC 輸出增益",
     no_device: "未連線裝置",
+    back_to_top: "回到頂部",
 
     presets_title: "預設",
     presets_search_placeholder: "篩選預設、遊戲或標籤… (Ctrl+F)",
@@ -1147,6 +1151,7 @@ pub static JA: Strings = Strings {
     web_hub_backup: "Web Hub バックアップ",
     dac_output_gain: "DAC 出力ゲイン",
     no_device: "未接続",
+    back_to_top: "トップへ",
 
     presets_title: "プリセット",
     presets_search_placeholder: "プリセット・ゲーム・タグを検索… (Ctrl+F)",
@@ -1391,6 +1396,7 @@ mod tests {
             seen.push(lang);
             let s = lang.strings();
             assert!(!s.nav_presets.is_empty());
+            assert!(!s.back_to_top.is_empty());
             assert!(!s.settings_title.is_empty());
             assert!(!s.settings_lang_appearance_title.is_empty());
             assert!(!s.settings_startup_tray_title.is_empty());
