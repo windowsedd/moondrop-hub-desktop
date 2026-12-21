@@ -389,11 +389,11 @@ pub(crate) fn render_scroll_edge_feathers(
 ) -> impl IntoElement {
     let (top_alpha, bottom_alpha) = motion::scroll_edge_shadow_alphas(offset_y, max_y);
     let heights: [f32; 4] = if compact {
-        [3.0, 4.0, 4.0, 5.0]
-    } else {
         [4.0, 5.0, 5.0, 6.0]
+    } else {
+        [6.0, 7.0, 7.0, 8.0]
     };
-    let opacities: [f32; 4] = [0.90, 0.60, 0.30, 0.10];
+    let opacities: [f32; 4] = [0.95, 0.72, 0.42, 0.16];
 
     div()
         .absolute()
@@ -408,7 +408,7 @@ pub(crate) fn render_scroll_edge_feathers(
                     .flex()
                     .flex_col()
                     .children((0..4).map(|i| {
-                        let color = if i == 0 { edge_rgb } else { base_rgb };
+                        let color = if i < 2 { edge_rgb } else { base_rgb };
                         div()
                             .w_full()
                             .h(px(heights[i]))
@@ -426,7 +426,7 @@ pub(crate) fn render_scroll_edge_feathers(
                     .flex()
                     .flex_col()
                     .children((0..4).rev().map(|i| {
-                        let color = if i == 0 { edge_rgb } else { base_rgb };
+                        let color = if i < 2 { edge_rgb } else { base_rgb };
                         div()
                             .w_full()
                             .h(px(heights[i]))
@@ -4082,6 +4082,7 @@ impl MoondropAppView {
                                         &self.quick_access_scroll_handle,
                                         quick_scroll_inner,
                                     )
+                                    .scroll_wheel(false)
                                     .enabled(!cx.reduce_motion()),
                                 )
                                 .child(render_scroll_edge_feathers(
@@ -4479,6 +4480,7 @@ impl Render for MoondropAppView {
                                             &self.main_scroll_handle,
                                             scroll_inner,
                                         )
+                                        .scroll_wheel(false)
                                         .enabled(!cx.reduce_motion()),
                                     )
                                     .child(render_scroll_edge_feathers(

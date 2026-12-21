@@ -484,8 +484,9 @@ impl Default for SmoothScrollState {
 }
 
 impl SmoothScrollState {
-    /// Exponential damping rate (per second). `14.5` reaches ~95% in ~200ms with zero bounce.
-    const DAMPING_RATE: f32 = 14.5;
+    /// Exponential damping rate (per second). `10.5` reaches ~95% in ~285ms with zero bounce,
+    /// giving every discrete mouse-wheel notch a palpable, silky smooth deceleration.
+    const DAMPING_RATE: f32 = 10.5;
     /// Snap-to-target epsilon (px) so animations stop cleanly without endless sub-pixel redraws.
     const SETTLE_EPSILON_PX: f32 = 0.4;
     /// Consecutive same-direction wheel ticks within this window ramp momentum smoothly.
@@ -856,15 +857,27 @@ mod tests {
 
         let mut y = 0.0;
         let mut steps = 0;
+        let mut y_at_frame_3 = None;
         while let Some(next_y) = sc.step(y, 600.0, 1.0 / 60.0) {
             assert!(next_y <= y && next_y >= -180.0);
             y = next_y;
             steps += 1;
+            if steps == 3 {
+                y_at_frame_3 = Some(y);
+            }
             if !sc.animating {
                 break;
             }
             assert!(steps < 120, "smooth scroll should settle cleanly");
         }
+        // At DAMPING_RATE = 10.5 (~285ms to 95%), frame 3 (~50ms) should be smoothly mid-glide
+        // (~41% of distance) rather than snapped, and settle cleanly without overshoot.
+        let frame_3 = y_at_frame_3.expect("glide should span multiple frames");
+        assert!(
+            frame_3 < -55.0 && frame_3 > -100.0,
+            "frame 3 offset {frame_3} should sit smoothly mid-glide for DAMPING_RATE = 10.5"
+        );
+        assert!(steps >= 20, "glide should span enough frames to feel silky");
         assert!((y - (-180.0)).abs() < 0.5);
         assert!(!sc.animating);
 

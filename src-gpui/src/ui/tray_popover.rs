@@ -2669,6 +2669,7 @@ impl Render for TrayPopoverView {
                             &self.tab_scroll_handle,
                             tray_scroll_inner,
                         )
+                        .scroll_wheel(false)
                         .enabled(!cx.reduce_motion()),
                     )
                     .child(render_scroll_edge_feathers(
