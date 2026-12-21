@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum Language {
     En,
+    #[serde(alias = "zh-CN", alias = "zh_CN")]
     ZhHans,
+    #[serde(alias = "zh-TW", alias = "zh_TW")]
     ZhHant,
+    #[serde(alias = "ja-JP", alias = "ja_JP")]
     Ja,
 }
 
@@ -30,6 +33,16 @@ impl Language {
             Self::ZhHans => "简",
             Self::ZhHant => "繁",
             Self::Ja => "日",
+        }
+    }
+
+    /// Canonical BCP-47 tag for diagnostics and element IDs.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhHans => "zh-hans",
+            Self::ZhHant => "zh-hant",
+            Self::Ja => "ja",
         }
     }
 
@@ -70,6 +83,69 @@ impl Language {
             Self::ZhHans => &ZH_HANS,
             Self::ZhHant => &ZH_HANT,
             Self::Ja => &JA,
+        }
+    }
+
+    /// Formats the backup card summary line in the active language.
+    pub fn format_settings_backup_desc(self, favs: usize, saved: usize, rules: usize) -> String {
+        match self {
+            Self::En => format!(
+                "Export or import Custom EQ, {favs} favourites, {saved} saved presets, {rules} game rules, and preferences as JSON"
+            ),
+            Self::ZhHans => format!(
+                "以 JSON 导出或导入自定义 EQ、{favs} 个收藏、{saved} 个已存预设、{rules} 条游戏规则与偏好设置"
+            ),
+            Self::ZhHant => format!(
+                "以 JSON 匯出或匯入自訂 EQ、{favs} 個收藏、{saved} 個已存預設、{rules} 條遊戲規則與偏好設定"
+            ),
+            Self::Ja => format!(
+                "カスタム EQ・お気に入り {favs} 件・保存プリセット {saved} 件・ゲームルール {rules} 件・環境設定を JSON で入出力"
+            ),
+        }
+    }
+
+    /// Formats the toast shown when the default startup page is changed.
+    pub fn format_toast_default_tab(self, tab_label: &str) -> String {
+        match self {
+            Self::En => format!("Default startup page set to {tab_label}"),
+            Self::ZhHans => format!("默认启动页面已设为「{tab_label}」"),
+            Self::ZhHant => format!("預設啟動頁面已設為「{tab_label}」"),
+            Self::Ja => format!("起動時の初期ページを「{tab_label}」に設定しました"),
+        }
+    }
+
+    /// Formats the toast shown when the Auto Game polling interval is updated.
+    pub fn format_toast_game_interval(self, secs: u64) -> String {
+        match self {
+            Self::En => format!("Game detection interval set to {secs}s"),
+            Self::ZhHans => format!("游戏检测间隔已设为 {secs} 秒"),
+            Self::ZhHant => format!("遊戲偵測間隔已設為 {secs} 秒"),
+            Self::Ja => format!("ゲーム検出間隔を {secs} 秒に設定しました"),
+        }
+    }
+
+    /// Formats the Auto Game Mode live switch / revert notification toast.
+    pub fn format_toast_game_switched(
+        self,
+        game_name: Option<&str>,
+        target_name: &str,
+        reverted: bool,
+    ) -> String {
+        if reverted {
+            match self {
+                Self::En => format!("Game exited — reverted EQ to {target_name}"),
+                Self::ZhHans => format!("游戏已退出 — EQ 已恢复为 {target_name}"),
+                Self::ZhHant => format!("遊戲已結束 — EQ 已還原為 {target_name}"),
+                Self::Ja => format!("ゲーム終了 — EQ を {target_name} に戻しました"),
+            }
+        } else {
+            let game = game_name.unwrap_or("Game");
+            match self {
+                Self::En => format!("Auto Game ({game}) → switched EQ to {target_name}"),
+                Self::ZhHans => format!("自动游戏（{game}）→ EQ 已切换至 {target_name}"),
+                Self::ZhHant => format!("自動遊戲（{game}）→ EQ 已切換至 {target_name}"),
+                Self::Ja => format!("自動ゲーム（{game}）→ EQ を {target_name} に切替"),
+            }
         }
     }
 }
@@ -140,6 +216,7 @@ pub struct Strings {
     pub direct_badge: &'static str,
     pub official_game_tunings: &'static str,
     pub auto_pre_gain_note: &'static str,
+    pub auto_pre_gain_off_note: &'static str,
     pub saved_website_presets: &'static str,
     pub browse_community: &'static str,
     pub saved_presets_empty: &'static str,
@@ -248,19 +325,44 @@ pub struct Strings {
     pub game_edit: &'static str,
     pub game_delete: &'static str,
 
-    // Settings View
+    // Settings View (Expanded 6-Card 1Terminal Settings Center)
     pub settings_title: &'static str,
+    pub settings_lang_appearance_title: &'static str,
+    pub settings_lang_appearance_desc: &'static str,
     pub settings_lang_title: &'static str,
     pub settings_lang_desc: &'static str,
-    pub settings_behavior_title: &'static str,
-    pub settings_behavior_desc: &'static str,
+    pub settings_animations_title: &'static str,
+    pub settings_animations_desc: &'static str,
+    pub settings_sidebar_collapsed_title: &'static str,
+    pub settings_sidebar_collapsed_desc: &'static str,
+    pub settings_startup_tray_title: &'static str,
+    pub settings_startup_tray_desc: &'static str,
     pub settings_autostart_title: &'static str,
     pub settings_autostart_desc: &'static str,
     pub settings_lightweight_title: &'static str,
     pub settings_lightweight_desc: &'static str,
+    pub settings_default_page_title: &'static str,
+    pub settings_default_page_desc: &'static str,
+    pub settings_audio_game_title: &'static str,
+    pub settings_audio_game_desc: &'static str,
+    pub settings_auto_pre_gain_title: &'static str,
+    pub settings_auto_pre_gain_desc: &'static str,
+    pub settings_game_interval_title: &'static str,
+    pub settings_game_interval_desc: &'static str,
+    pub settings_game_toast_title: &'static str,
+    pub settings_game_toast_desc: &'static str,
     pub settings_backup_title: &'static str,
+    pub settings_backup_card_desc: &'static str,
+    pub settings_backup_row_title: &'static str,
     pub settings_import_backup: &'static str,
     pub settings_export_backup: &'static str,
+    pub settings_config_folder_title: &'static str,
+    pub settings_open_config_folder: &'static str,
+    pub settings_reset_prefs_title: &'static str,
+    pub settings_reset_prefs_desc: &'static str,
+    pub settings_reset_defaults_btn: &'static str,
+    pub settings_confirm_reset_btn: &'static str,
+    pub settings_cancel_btn: &'static str,
     pub settings_icon_title: &'static str,
     pub settings_icon_desc: &'static str,
     pub settings_reset_default: &'static str,
@@ -278,6 +380,13 @@ pub struct Strings {
     pub glyph_bolt: &'static str,
     pub glyph_eq: &'static str,
     pub glyph_text: &'static str,
+    pub settings_about_title: &'static str,
+    pub settings_about_desc: &'static str,
+    pub about_app_version: &'static str,
+    pub about_engine: &'static str,
+    pub about_device_firmware: &'static str,
+    pub about_usb_id: &'static str,
+    pub about_config_path: &'static str,
 
     // Tray Popover
     pub tray_tab_presets: &'static str,
@@ -287,10 +396,24 @@ pub struct Strings {
     pub tray_open_hub: &'static str,
     pub tray_quit: &'static str,
 
-    // Common Toasts
+    // Common & Settings Toasts
     pub toast_device_synced: &'static str,
     pub toast_no_device: &'static str,
     pub toast_language_updated: &'static str,
+    pub toast_animations_on: &'static str,
+    pub toast_animations_off: &'static str,
+    pub toast_autostart_on: &'static str,
+    pub toast_autostart_off: &'static str,
+    pub toast_lightweight_on: &'static str,
+    pub toast_lightweight_off: &'static str,
+    pub toast_auto_pre_gain_on: &'static str,
+    pub toast_auto_pre_gain_off: &'static str,
+    pub toast_game_toast_on: &'static str,
+    pub toast_game_toast_off: &'static str,
+    pub toast_opened_config_folder: &'static str,
+    pub toast_prefs_reset: &'static str,
+    pub toast_icon_applied: &'static str,
+    pub toast_icon_reset: &'static str,
 }
 
 impl Strings {
@@ -354,6 +477,7 @@ pub static EN: Strings = Strings {
     direct_badge: "Direct",
     official_game_tunings: "Official Game Tunings",
     auto_pre_gain_note: "Auto Pre-Gain anti-clipping",
+    auto_pre_gain_off_note: "Auto Pre-Gain off",
     saved_website_presets: "Saved Website Presets",
     browse_community: "+ Browse Community",
     saved_presets_empty: "No saved community presets yet. Open Community to save tunings offline.",
@@ -459,17 +583,42 @@ pub static EN: Strings = Strings {
     game_delete: "Delete",
 
     settings_title: "Settings",
-    settings_lang_title: "Language",
-    settings_lang_desc: "Choose the interface language (applies immediately to main window & tray)",
-    settings_behavior_title: "Application Behavior",
-    settings_behavior_desc: "Windows startup integration and background tray lifecycle",
+    settings_lang_appearance_title: "Language & Appearance",
+    settings_lang_appearance_desc: "Display language, motion feel, and sidebar layout",
+    settings_lang_title: "Interface Language",
+    settings_lang_desc: "Switches all screens, tray popover, and notifications live without restarting",
+    settings_animations_title: "UX Animations",
+    settings_animations_desc: "Smooth curve morphing and panel transitions (also respects Windows reduced motion)",
+    settings_sidebar_collapsed_title: "Start with Sidebar Collapsed",
+    settings_sidebar_collapsed_desc: "Keep the left sidebar collapsed for a wider workspace (live-synced with top-left toggle)",
+    settings_startup_tray_title: "Startup & System Tray",
+    settings_startup_tray_desc: "Windows sign-in integration, tray lifecycle, and initial screen",
     settings_autostart_title: "Start with Windows (Minimized)",
     settings_autostart_desc: "Launches quietly to the system tray on Windows sign-in (--minimized)",
-    settings_lightweight_title: "Lightweight Mode",
+    settings_lightweight_title: "Lightweight Mode (Hide to Tray on Close)",
     settings_lightweight_desc: "Closing the main window hides to the system tray instead of exiting",
-    settings_backup_title: "Backup & Restore",
+    settings_default_page_title: "Default Startup Page",
+    settings_default_page_desc: "Screen opened automatically when launching MOONDROP Hub",
+    settings_audio_game_title: "Audio & Auto Game",
+    settings_audio_game_desc: "Anti-clipping headroom scaling and background game watcher behavior",
+    settings_auto_pre_gain_title: "Auto Pre-Gain Anti-Clipping",
+    settings_auto_pre_gain_desc: "Automatically scales negative Pre-Gain headroom when applying game or community EQ",
+    settings_game_interval_title: "Game Detection Interval",
+    settings_game_interval_desc: "How often Auto Game Mode scans the foreground window and running games",
+    settings_game_toast_title: "Game Switch Notifications",
+    settings_game_toast_desc: "Show a toast notification whenever Auto Game Mode switches or reverts EQ",
+    settings_backup_title: "Backup, Data & Maintenance",
+    settings_backup_card_desc: "Portable JSON backups, local configuration directory, and safe preference reset",
+    settings_backup_row_title: "JSON Backup & Restore",
     settings_import_backup: "Import Backup",
     settings_export_backup: "Export Backup",
+    settings_config_folder_title: "Configuration Folder",
+    settings_open_config_folder: "Open Config Folder",
+    settings_reset_prefs_title: "Reset Preferences",
+    settings_reset_prefs_desc: "Restores language, motion, startup, and audio preferences only — preserves presets, favourites, and game rules",
+    settings_reset_defaults_btn: "Reset Defaults",
+    settings_confirm_reset_btn: "Confirm Reset?",
+    settings_cancel_btn: "Cancel",
     settings_icon_title: "Live Tray Icon Editor",
     settings_icon_desc: "Customize your 64×64 RGBA Windows system tray badge in real time",
     settings_reset_default: "Reset Default",
@@ -487,6 +636,13 @@ pub static EN: Strings = Strings {
     glyph_bolt: "Bolt",
     glyph_eq: "EQ",
     glyph_text: "Text",
+    settings_about_title: "Device & About",
+    settings_about_desc: "Application version, connected device metadata, and local storage",
+    about_app_version: "App Version",
+    about_engine: "Engine",
+    about_device_firmware: "Device & Firmware",
+    about_usb_id: "USB ID",
+    about_config_path: "Config Path",
 
     tray_tab_presets: "Presets",
     tray_tab_auto_game: "Auto Game",
@@ -498,6 +654,20 @@ pub static EN: Strings = Strings {
     toast_device_synced: "Device synced",
     toast_no_device: "No MOONDROP USB device detected",
     toast_language_updated: "Language updated",
+    toast_animations_on: "UX Animations enabled",
+    toast_animations_off: "UX Animations reduced (instant transitions)",
+    toast_autostart_on: "Start with Windows (Minimized) enabled",
+    toast_autostart_off: "Start with Windows disabled",
+    toast_lightweight_on: "Lightweight Mode on: closing window hides to tray",
+    toast_lightweight_off: "Lightweight Mode off: closing window exits app",
+    toast_auto_pre_gain_on: "Auto Pre-Gain anti-clipping enabled",
+    toast_auto_pre_gain_off: "Auto Pre-Gain anti-clipping disabled",
+    toast_game_toast_on: "Game switch notifications enabled",
+    toast_game_toast_off: "Game switch notifications muted",
+    toast_opened_config_folder: "Opened configuration folder",
+    toast_prefs_reset: "Preferences reset to defaults (presets, favourites & rules preserved)",
+    toast_icon_applied: "Custom tray icon saved & applied",
+    toast_icon_reset: "Restored default MOONDROP crescent tray icon",
 };
 
 pub static ZH_HANS: Strings = Strings {
@@ -537,6 +707,7 @@ pub static ZH_HANS: Strings = Strings {
     direct_badge: "直通",
     official_game_tunings: "官方游戏调音",
     auto_pre_gain_note: "自动防削波 Pre-Gain",
+    auto_pre_gain_off_note: "自动前级已关闭",
     saved_website_presets: "已保存的社区预设",
     browse_community: "+ 浏览社区",
     saved_presets_empty: "尚未保存社区预设。前往「社区调音」点击保存即可离线使用。",
@@ -642,17 +813,44 @@ pub static ZH_HANS: Strings = Strings {
     game_delete: "删除",
 
     settings_title: "设置",
+    settings_lang_appearance_title: "语言与外观",
+    settings_lang_appearance_desc: "界面语言、动效过渡与侧边栏布局",
     settings_lang_title: "界面语言",
-    settings_lang_desc: "选择显示语言（立即生效于主窗口与系统托盘）",
-    settings_behavior_title: "应用行为",
-    settings_behavior_desc: "Windows 开机自启与后台托盘驻留策略",
+    settings_lang_desc: "立即切换所有界面、系统托盘弹窗与通知语言，无需重启",
+    settings_animations_title: "界面动效",
+    settings_animations_desc: "平滑曲线过渡与面板转场效果（同时遵循 Windows 减少动画设置）",
+    settings_sidebar_collapsed_title: "启动时折叠左侧导航栏",
+    settings_sidebar_collapsed_desc: "保持左侧导航栏折叠以获得更宽工作区（与左上角切换钮实时同步）",
+    settings_startup_tray_title: "启动与系统托盘",
+    settings_startup_tray_desc: "Windows 开机集成、后台驻留行为与默认启动页面",
     settings_autostart_title: "开机自启（最小化至托盘）",
     settings_autostart_desc: "登录 Windows 时静默启动到系统托盘 (--minimized)",
-    settings_lightweight_title: "轻量驻留模式",
+    settings_lightweight_title: "轻量模式（关闭时隐藏至托盘）",
     settings_lightweight_desc: "关闭主窗口时最小化到系统托盘而非直接退出",
-    settings_backup_title: "备份与恢复",
+    settings_default_page_title: "默认启动页面",
+    settings_default_page_desc: "打开 MOONDROP Hub 主窗口时优先显示的页面",
+    settings_audio_game_title: "音频与自动游戏模式",
+    settings_audio_game_desc: "防削波前级增益策略与后台游戏检测轮询设置",
+    settings_auto_pre_gain_title: "自动前级防削波",
+    settings_auto_pre_gain_desc:
+        "写入官方游戏调音或社区 EQ 时，自动计算并应用负前级增益避免数字削波",
+    settings_game_interval_title: "游戏检测间隔",
+    settings_game_interval_desc: "后台检测前台窗口与运行中游戏的轮询周期",
+    settings_game_toast_title: "游戏切换通知",
+    settings_game_toast_desc: "当自动游戏模式切换或恢复 EQ 预设时显示提示消息",
+    settings_backup_title: "备份与数据维护",
+    settings_backup_card_desc: "便携式 JSON 备份、本地配置目录与安全偏好重置",
+    settings_backup_row_title: "配置文件备份与恢复",
     settings_import_backup: "导入备份",
     settings_export_backup: "导出备份",
+    settings_config_folder_title: "配置文件目录",
+    settings_open_config_folder: "打开配置文件夹",
+    settings_reset_prefs_title: "重置偏好设置",
+    settings_reset_prefs_desc:
+        "仅恢复语言、动效、启动与音频偏好为默认值；已保存的预设、收藏与游戏规则均会保留",
+    settings_reset_defaults_btn: "重置默认值",
+    settings_confirm_reset_btn: "确认重置？",
+    settings_cancel_btn: "取消",
     settings_icon_title: "实时托盘图标编辑器",
     settings_icon_desc: "实时自定义 64×64 RGBA Windows 系统托盘图标",
     settings_reset_default: "恢复默认",
@@ -670,6 +868,13 @@ pub static ZH_HANS: Strings = Strings {
     glyph_bolt: "闪电",
     glyph_eq: "波形",
     glyph_text: "文字",
+    settings_about_title: "设备与关于",
+    settings_about_desc: "应用版本、已连接硬件信息与本地配置路径",
+    about_app_version: "应用版本",
+    about_engine: "渲染引擎",
+    about_device_firmware: "设备与固件",
+    about_usb_id: "USB 识别码",
+    about_config_path: "配置文件路径",
 
     tray_tab_presets: "预设",
     tray_tab_auto_game: "游戏",
@@ -681,6 +886,20 @@ pub static ZH_HANS: Strings = Strings {
     toast_device_synced: "设备已同步",
     toast_no_device: "未检测到水月雨 USB 设备",
     toast_language_updated: "界面语言已切换",
+    toast_animations_on: "已开启界面动效",
+    toast_animations_off: "已减弱界面动效（即时切换）",
+    toast_autostart_on: "已启用开机自启（最小化至托盘）",
+    toast_autostart_off: "已关闭开机自启",
+    toast_lightweight_on: "已开启轻量模式：关闭窗口时隐藏至托盘",
+    toast_lightweight_off: "已关闭轻量模式：关闭窗口时直接退出",
+    toast_auto_pre_gain_on: "已开启自动前级防削波",
+    toast_auto_pre_gain_off: "已关闭自动前级防削波",
+    toast_game_toast_on: "已开启游戏切换通知",
+    toast_game_toast_off: "已静音游戏切换通知",
+    toast_opened_config_folder: "已打开配置文件目录",
+    toast_prefs_reset: "已重置偏好设置（已保留预设、收藏与游戏规则）",
+    toast_icon_applied: "自定义托盘图标已保存并应用",
+    toast_icon_reset: "已恢复水月雨默认弯月托盘图标",
 };
 
 pub static ZH_HANT: Strings = Strings {
@@ -720,6 +939,7 @@ pub static ZH_HANT: Strings = Strings {
     direct_badge: "直通",
     official_game_tunings: "官方遊戲調音",
     auto_pre_gain_note: "自動防削波 Pre-Gain",
+    auto_pre_gain_off_note: "自動前級已關閉",
     saved_website_presets: "已儲存的社群預設",
     browse_community: "+ 瀏覽社群",
     saved_presets_empty: "尚未儲存社群預設。開啟「社群調音」即可儲存並離線套用。",
@@ -825,17 +1045,44 @@ pub static ZH_HANT: Strings = Strings {
     game_delete: "刪除",
 
     settings_title: "設定",
-    settings_lang_title: "顯示語言",
-    settings_lang_desc: "選擇介面語言（立即套用於主視窗與系統匣）",
-    settings_behavior_title: "應用程式行為",
-    settings_behavior_desc: "Windows 開機自動啟動與背景系統匣駐留設定",
+    settings_lang_appearance_title: "語言與外觀",
+    settings_lang_appearance_desc: "介面語言、動態過渡與側邊欄版面配置",
+    settings_lang_title: "介面語言",
+    settings_lang_desc: "立即切換所有畫面、系統匣彈窗與通知語言，無需重啟",
+    settings_animations_title: "介面動態效果",
+    settings_animations_desc: "平滑曲線變形與面板轉場效果（同時遵循 Windows 減少動態設定）",
+    settings_sidebar_collapsed_title: "啟動時收合左側導覽欄",
+    settings_sidebar_collapsed_desc: "保持左側導覽欄收合以騰出更多工作區（與左上角切換鈕即時同步）",
+    settings_startup_tray_title: "啟動與系統匣",
+    settings_startup_tray_desc: "Windows 開機整合、背景常駐行為與啟動預設頁面",
     settings_autostart_title: "開機自動啟動（最小化至系統匣）",
     settings_autostart_desc: "登入 Windows 時靜默啟動至系統匣 (--minimized)",
-    settings_lightweight_title: "輕量駐留模式",
+    settings_lightweight_title: "輕量模式（關閉時隱藏至系統匣）",
     settings_lightweight_desc: "關閉主視窗時隱藏至系統匣而不直接結束程式",
-    settings_backup_title: "備份與還原",
+    settings_default_page_title: "預設啟動頁面",
+    settings_default_page_desc: "開啟 MOONDROP Hub 主視窗時優先顯示的頁面",
+    settings_audio_game_title: "音訊與自動遊戲模式",
+    settings_audio_game_desc: "防破音前級增益策略與背景遊戲偵測輪詢設定",
+    settings_auto_pre_gain_title: "自動前級防破音",
+    settings_auto_pre_gain_desc:
+        "寫入官方遊戲調音或社群 EQ 時，自動計算並套用負前級增益避免數位削波",
+    settings_game_interval_title: "遊戲偵測間隔",
+    settings_game_interval_desc: "背景偵測前景視窗與執行中遊戲的輪詢週期",
+    settings_game_toast_title: "遊戲切換通知",
+    settings_game_toast_desc: "當自動遊戲模式切換或還原 EQ 預設時顯示提示訊息",
+    settings_backup_title: "備份與資料維護",
+    settings_backup_card_desc: "可攜式 JSON 備份、本機設定資料夾與安全偏好重設",
+    settings_backup_row_title: "設定檔備份與還原",
     settings_import_backup: "匯入備份",
     settings_export_backup: "匯出備份",
+    settings_config_folder_title: "設定檔資料夾",
+    settings_open_config_folder: "開啟設定資料夾",
+    settings_reset_prefs_title: "重設偏好設定",
+    settings_reset_prefs_desc:
+        "僅還原語言、動畫、啟動與音訊偏好為預設值；已儲存的預設、收藏與遊戲規則皆會保留",
+    settings_reset_defaults_btn: "重設預設值",
+    settings_confirm_reset_btn: "確定重設？",
+    settings_cancel_btn: "取消",
     settings_icon_title: "即時系統匣圖示編輯器",
     settings_icon_desc: "即時自訂 64×64 RGBA Windows 系統匣圖示",
     settings_reset_default: "還原預設",
@@ -853,6 +1100,13 @@ pub static ZH_HANT: Strings = Strings {
     glyph_bolt: "閃電",
     glyph_eq: "波形",
     glyph_text: "文字",
+    settings_about_title: "裝置與關於",
+    settings_about_desc: "應用程式版本、已連線硬體資訊與本機設定路徑",
+    about_app_version: "應用程式版本",
+    about_engine: "執行引擎",
+    about_device_firmware: "裝置與韌體",
+    about_usb_id: "USB 識別碼",
+    about_config_path: "設定檔路徑",
 
     tray_tab_presets: "預設",
     tray_tab_auto_game: "遊戲",
@@ -864,6 +1118,20 @@ pub static ZH_HANT: Strings = Strings {
     toast_device_synced: "裝置已同步",
     toast_no_device: "未偵測到 MOONDROP USB 裝置",
     toast_language_updated: "顯示語言已更新",
+    toast_animations_on: "已開啟介面動態效果",
+    toast_animations_off: "已減少介面動態效果（即時切換）",
+    toast_autostart_on: "已啟用開機自動啟動（最小化至系統匣）",
+    toast_autostart_off: "已關閉開機自動啟動",
+    toast_lightweight_on: "已啟用輕量模式：關閉視窗時隱藏至系統匣",
+    toast_lightweight_off: "已關閉輕量模式：關閉視窗時直接結束程式",
+    toast_auto_pre_gain_on: "已開啟自動前級防破音",
+    toast_auto_pre_gain_off: "已關閉自動前級防破音",
+    toast_game_toast_on: "已開啟遊戲切換通知",
+    toast_game_toast_off: "已靜音遊戲切換通知",
+    toast_opened_config_folder: "已開啟設定檔資料夾",
+    toast_prefs_reset: "已重設偏好設定（已保留預設、收藏與遊戲規則）",
+    toast_icon_applied: "自訂系統匣圖示已儲存並套用",
+    toast_icon_reset: "已還原 MOONDROP 預設彎月系統匣圖示",
 };
 
 pub static JA: Strings = Strings {
@@ -903,6 +1171,7 @@ pub static JA: Strings = Strings {
     direct_badge: "ダイレクト",
     official_game_tunings: "公式ゲームチューニング",
     auto_pre_gain_note: "自動クリップ防止 Pre-Gain",
+    auto_pre_gain_off_note: "自動プリゲイン オフ",
     saved_website_presets: "保存済みコミュニティプリセット",
     browse_community: "+ コミュニティを見る",
     saved_presets_empty: "保存済みのプリセットはありません。コミュニティから保存するとオフラインで使えます。",
@@ -1008,17 +1277,42 @@ pub static JA: Strings = Strings {
     game_delete: "削除",
 
     settings_title: "設定",
+    settings_lang_appearance_title: "言語と外観",
+    settings_lang_appearance_desc: "表示言語・モーション演出・サイドバーのレイアウト",
     settings_lang_title: "表示言語",
-    settings_lang_desc: "UI の表示言語を選択します（メインウィンドウとトレイに即時反映）",
-    settings_behavior_title: "アプリ動作",
-    settings_behavior_desc: "Windows 起動時の自動起動とトレイ常駐の設定",
+    settings_lang_desc: "すべての画面・トレイポップオーバー・通知の言語を再起動なしで切替",
+    settings_animations_title: "UX アニメーション",
+    settings_animations_desc: "滑らかなカーブ補間とパネル切替（Windows の視覚効果設定も尊重）",
+    settings_sidebar_collapsed_title: "起動時にサイドバーを折りたたむ",
+    settings_sidebar_collapsed_desc: "左サイドバーを折りたたんで作業領域を広げます（左上の切替ボタンと連動）",
+    settings_startup_tray_title: "起動とシステムトレイ",
+    settings_startup_tray_desc: "Windows サインイン連携・トレイ常駐・起動時の初期画面",
     settings_autostart_title: "Windows 起動時に自動起動（最小化）",
     settings_autostart_desc: "サインイン時にシステムトレイへ静かに起動します (--minimized)",
-    settings_lightweight_title: "軽量トレイ常駐モード",
-    settings_lightweight_desc: "ウィンドウを閉じても終了せずシステムトレイに格納します",
-    settings_backup_title: "バックアップと復元",
+    settings_lightweight_title: "軽量モード（閉じる時にトレイへ格納）",
+    settings_lightweight_desc: "メインウィンドウを閉じても終了せずシステムトレイに常駐します",
+    settings_default_page_title: "起動時の初期ページ",
+    settings_default_page_desc: "MOONDROP Hub 起動時に自動で開くページ",
+    settings_audio_game_title: "オーディオと自動ゲームモード",
+    settings_audio_game_desc: "クリップ防止プリゲイン制御とバックグラウンドゲーム監視",
+    settings_auto_pre_gain_title: "自動プリゲイン（クリップ防止）",
+    settings_auto_pre_gain_desc: "公式ゲームやコミュニティ EQ 適用時に負のプリゲインを自動計算して音割れを防止",
+    settings_game_interval_title: "ゲーム検出間隔",
+    settings_game_interval_desc: "アクティブウィンドウと実行中ゲームを監視するポーリング周期",
+    settings_game_toast_title: "ゲーム切替通知",
+    settings_game_toast_desc: "自動ゲームモードで EQ が切替・復元されたときに通知を表示します",
+    settings_backup_title: "バックアップ・データ管理",
+    settings_backup_card_desc: "ポータブル JSON バックアップ、ローカル設定フォルダ、安全な設定リセット",
+    settings_backup_row_title: "JSON バックアップと復元",
     settings_import_backup: "バックアップ読込",
     settings_export_backup: "バックアップ書出",
+    settings_config_folder_title: "設定フォルダ",
+    settings_open_config_folder: "設定フォルダを開く",
+    settings_reset_prefs_title: "環境設定をリセット",
+    settings_reset_prefs_desc: "言語・アニメーション・起動・オーディオ設定のみ初期値に戻します（プリセット・お気に入り・ゲームルールは保持）",
+    settings_reset_defaults_btn: "初期値に戻す",
+    settings_confirm_reset_btn: "リセットを実行？",
+    settings_cancel_btn: "キャンセル",
     settings_icon_title: "ライブ トレイアイコン エディタ",
     settings_icon_desc: "64×64 RGBA の Windows トレイアイコンをリアルタイムに編集",
     settings_reset_default: "初期アイコンに戻す",
@@ -1036,6 +1330,13 @@ pub static JA: Strings = Strings {
     glyph_bolt: "稲妻",
     glyph_eq: "波形",
     glyph_text: "文字",
+    settings_about_title: "デバイスとアプリ情報",
+    settings_about_desc: "アプリバージョン・接続中のハードウェア情報・ローカル設定パス",
+    about_app_version: "アプリバージョン",
+    about_engine: "エンジン",
+    about_device_firmware: "デバイス / ファームウェア",
+    about_usb_id: "USB ID",
+    about_config_path: "設定パス",
 
     tray_tab_presets: "プリセット",
     tray_tab_auto_game: "ゲーム",
@@ -1047,6 +1348,20 @@ pub static JA: Strings = Strings {
     toast_device_synced: "デバイスを同期しました",
     toast_no_device: "MOONDROP USB デバイスが見つかりません",
     toast_language_updated: "言語を切り替えました",
+    toast_animations_on: "UX アニメーションを有効にしました",
+    toast_animations_off: "UX アニメーションを簡略化しました（即時切替）",
+    toast_autostart_on: "Windows 起動時の自動起動（最小化）を有効にしました",
+    toast_autostart_off: "Windows 起動時の自動起動を無効にしました",
+    toast_lightweight_on: "軽量モード ON: 閉じるとシステムトレイに格納します",
+    toast_lightweight_off: "軽量モード OFF: 閉じるとアプリを終了します",
+    toast_auto_pre_gain_on: "自動プリゲイン（クリップ防止）を有効にしました",
+    toast_auto_pre_gain_off: "自動プリゲイン（クリップ防止）を無効にしました",
+    toast_game_toast_on: "ゲーム切替通知を有効にしました",
+    toast_game_toast_off: "ゲーム切替通知をミュートしました",
+    toast_opened_config_folder: "設定フォルダを開きました",
+    toast_prefs_reset: "環境設定を初期値に戻しました（プリセット・お気に入り・ルールは保持）",
+    toast_icon_applied: "カスタムトレイアイコンを保存・適用しました",
+    toast_icon_reset: "既定の MOONDROP 三日月トレイアイコンに戻しました",
 };
 
 #[cfg(test)]
@@ -1077,11 +1392,49 @@ mod tests {
             let s = lang.strings();
             assert!(!s.nav_presets.is_empty());
             assert!(!s.settings_title.is_empty());
+            assert!(!s.settings_lang_appearance_title.is_empty());
+            assert!(!s.settings_startup_tray_title.is_empty());
+            assert!(!s.settings_audio_game_title.is_empty());
+            assert!(!s.settings_backup_title.is_empty());
+            assert!(!s.settings_about_title.is_empty());
             assert!(!lang.native_name().is_empty());
             assert!(!lang.short_code().is_empty());
+            assert!(!lang.format_settings_backup_desc(1, 2, 3).is_empty());
+            assert!(!lang.format_toast_default_tab("Presets").is_empty());
+            assert!(!lang.format_toast_game_interval(5).is_empty());
+            assert!(!lang
+                .format_toast_game_switched(Some("CS2"), "FPS 1", false)
+                .is_empty());
+            assert!(!lang
+                .format_toast_game_switched(None, "Default", true)
+                .is_empty());
             lang = lang.next();
         }
         assert_eq!(seen, Language::ALL.to_vec());
         assert_eq!(lang, Language::En);
+    }
+
+    #[test]
+    fn language_serde_accepts_canonical_and_legacy_locale_aliases() {
+        assert_eq!(
+            serde_json::from_str::<Language>("\"zh-hant\"").unwrap(),
+            Language::ZhHant
+        );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"zh-TW\"").unwrap(),
+            Language::ZhHant
+        );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"zh-CN\"").unwrap(),
+            Language::ZhHans
+        );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"ja\"").unwrap(),
+            Language::Ja
+        );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"ja-JP\"").unwrap(),
+            Language::Ja
+        );
     }
 }

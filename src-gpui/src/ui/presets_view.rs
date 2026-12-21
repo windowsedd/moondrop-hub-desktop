@@ -1411,7 +1411,11 @@ fn render_official_game_presets_section(
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(palette::TEXT_MUTED))
-                        .child(s.auto_pre_gain_note),
+                        .child(if view.auto_pre_gain_enabled {
+                            s.auto_pre_gain_note
+                        } else {
+                            s.auto_pre_gain_off_note
+                        }),
                 ),
         )
         .child(render_three_col_grid(tiles))

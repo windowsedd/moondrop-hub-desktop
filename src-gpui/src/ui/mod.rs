@@ -15,7 +15,9 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::base::{InteractiveElementExt as _, ScrollBounce};
+use gpui_kit::base::{
+    set_reduce_motion_preference, InteractiveElementExt as _, ReduceMotionPreference, ScrollBounce,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -48,7 +50,8 @@ use crate::peq::{
     RAYS_PEQ_INDEX,
 };
 use crate::saved_presets::{
-    compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key, SavedPreset,
+    compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key, DefaultTab,
+    SavedPreset,
 };
 use crate::state::{preset_short_name, AppBackend, PRESETS};
 
@@ -148,6 +151,28 @@ pub fn apply_dark_theme(cx: &mut App) {
         theme.radius = px(8.0);
         theme.radius_lg = px(12.0);
     });
+}
+
+/// Applies the user's UX Animations preference into `gpui-base`'s global reduced-motion system.
+/// When `enabled` is `true`, hands control back to `ReduceMotionPreference::System` so Windows'
+/// OS-level "Reduce motion" accessibility setting is still respected.
+pub fn apply_animations_preference(enabled: bool, cx: &mut App) {
+    let pref = if enabled {
+        ReduceMotionPreference::System
+    } else {
+        ReduceMotionPreference::Reduce
+    };
+    set_reduce_motion_preference(pref, cx);
+}
+
+/// Maps a persisted `DefaultTab` startup preference to the corresponding `NavTab`.
+pub fn nav_tab_for_default(tab: DefaultTab) -> NavTab {
+    match tab {
+        DefaultTab::Presets => NavTab::Presets,
+        DefaultTab::CustomEq => NavTab::Peq,
+        DefaultTab::Community => NavTab::Community,
+        DefaultTab::AutoGame => NavTab::GameMode,
+    }
 }
 
 /// Top-level navigation tabs in the main MOONDROP Hub window.
@@ -410,6 +435,12 @@ pub struct MoondropAppView {
     // Settings & Live Tray Icon Editor state
     pub(crate) autostart_enabled: bool,
     pub(crate) lightweight_mode: bool,
+    pub(crate) animations_enabled: bool,
+    pub(crate) default_tab: DefaultTab,
+    pub(crate) auto_pre_gain_enabled: bool,
+    pub(crate) game_poll_interval_secs: u64,
+    pub(crate) game_switch_toast_enabled: bool,
+    pub(crate) settings_confirm_reset: bool,
     pub(crate) icon_spec: IconSpec,
     pub(crate) icon_badge_input: Entity<InputState>,
     pub(crate) icon_preview: RgbaImage,
@@ -438,8 +469,16 @@ impl MoondropAppView {
         let favorites = backend.favorites();
         let active_saved_preset_id = backend.active_saved_preset_id();
         let sidebar_collapsed = backend.is_sidebar_collapsed();
+        let prefs = backend.preferences();
         let language = backend.language();
         let s = language.strings();
+        let animations_enabled = prefs.animations_enabled;
+        let default_tab = prefs.default_tab;
+        let auto_pre_gain_enabled = prefs.auto_pre_gain_enabled;
+        let game_poll_interval_secs = backend.game_poll_interval_secs();
+        let game_switch_toast_enabled = prefs.game_switch_toast_enabled;
+        apply_animations_preference(animations_enabled, cx);
+        let initial_tab = nav_tab_for_default(default_tab);
         let autostart_enabled = backend.is_autostart_enabled();
         let lightweight_mode = backend.is_lightweight_mode();
         let icon_spec = IconSpec::default();
@@ -609,7 +648,7 @@ impl MoondropAppView {
             tray_icon_tx,
             open_backup_webview_tx,
             focus_handle,
-            active_tab: NavTab::Presets,
+            active_tab: initial_tab,
             tab_transition_gen: 0,
             sidebar_collapsed,
             sidebar_toggle_gen: 0,
@@ -687,6 +726,12 @@ impl MoondropAppView {
             running_exes: Vec::new(),
             autostart_enabled,
             lightweight_mode,
+            animations_enabled,
+            default_tab,
+            auto_pre_gain_enabled,
+            game_poll_interval_secs,
+            game_switch_toast_enabled,
+            settings_confirm_reset: false,
             icon_spec,
             icon_badge_input,
             icon_preview,
@@ -706,6 +751,9 @@ impl MoondropAppView {
         };
 
         view.refresh_all(window, cx);
+        if initial_tab == NavTab::Community {
+            view.fetch_community_page(1, window, cx);
+        }
         view
     }
 
@@ -1116,6 +1164,7 @@ impl MoondropAppView {
             let _ = this.update_in(cx, |view, window, cx| match result {
                 Ok(summary) => {
                     view.refresh_game_status(cx);
+                    view.sync_preferences_from_backend(window, cx);
                     if let Some((bands, pre_gain)) = summary.restored_peq {
                         view.peq_ab.reset();
                         let before = view.current_peq_snapshot();
@@ -1151,16 +1200,7 @@ impl MoondropAppView {
         self.language.strings()
     }
 
-    pub(crate) fn set_language(
-        &mut self,
-        lang: Language,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.language == lang {
-            return;
-        }
-        self.language = self.backend.set_language(lang);
+    fn sync_input_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.language.strings();
         self.presets_search_input.update(cx, |st, cx| {
             st.set_placeholder(s.presets_search_placeholder, window, cx)
@@ -1180,6 +1220,34 @@ impl MoondropAppView {
         self.game_search_input.update(cx, |st, cx| {
             st.set_placeholder(s.game_search_placeholder, window, cx)
         });
+    }
+
+    fn sync_preferences_from_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = self.backend.preferences();
+        self.language = self.backend.language();
+        self.animations_enabled = prefs.animations_enabled;
+        self.default_tab = prefs.default_tab;
+        self.sidebar_collapsed = self.backend.is_sidebar_collapsed();
+        self.auto_pre_gain_enabled = prefs.auto_pre_gain_enabled;
+        self.game_poll_interval_secs = self.backend.game_poll_interval_secs();
+        self.game_switch_toast_enabled = prefs.game_switch_toast_enabled;
+        apply_animations_preference(self.animations_enabled, cx);
+        self.sync_input_placeholders(window, cx);
+    }
+
+    pub(crate) fn set_language(
+        &mut self,
+        lang: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.language == lang {
+            return;
+        }
+        self.language = self.backend.set_language(lang);
+        self.settings_confirm_reset = false;
+        self.sync_input_placeholders(window, cx);
+        let s = self.language.strings();
         self.set_status_message(
             format!("{}: {}", s.toast_language_updated, lang.native_name()),
             cx,
@@ -1290,6 +1358,7 @@ impl MoondropAppView {
     ) {
         if self.active_tab != tab {
             self.active_tab = tab;
+            self.settings_confirm_reset = false;
             self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
             self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
             self.main_smooth_scroll.reset();
@@ -1389,6 +1458,38 @@ impl MoondropAppView {
 
     /// Queries USB-HID device status off the UI thread and refreshes in-memory game mode state.
     pub fn refresh_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_all_internal(true, window, cx);
+    }
+
+    /// Called by the main poll loop when Auto Game Mode detects a game change or switches EQ.
+    /// Emits a localized toast only when `game_switch_toast_enabled` is enabled in Settings.
+    pub fn on_game_detector_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending_ev = self.backend.take_pending_game_switch_event();
+        self.refresh_all_internal(false, window, cx);
+        if self.game_switch_toast_enabled {
+            if let Some(ev) = pending_ev {
+                let target_name = ev
+                    .saved_preset_id
+                    .as_deref()
+                    .and_then(|id| self.saved_preset_title(id))
+                    .map(compact_preset_title)
+                    .unwrap_or_else(|| preset_short_name(ev.preset_index).to_string());
+                let msg = self.language.format_toast_game_switched(
+                    ev.game_name.as_deref(),
+                    &target_name,
+                    ev.reverted,
+                );
+                self.set_status_message(msg, cx);
+            }
+        }
+    }
+
+    fn refresh_all_internal(
+        &mut self,
+        show_sync_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.refresh_game_status(cx);
         if self.busy {
             self.pending_refresh = true;
@@ -1396,7 +1497,9 @@ impl MoondropAppView {
         }
         self.pending_refresh = false;
         self.busy = true;
-        self.status_message = Some("Scanning USB-HID devices...".to_string());
+        if show_sync_toast {
+            self.status_message = Some("Scanning USB-HID devices...".to_string());
+        }
         cx.notify();
 
         let backend = self.backend.clone();
@@ -1414,12 +1517,14 @@ impl MoondropAppView {
                         let connected = status.connected;
                         view.device_status = status;
                         view.sync_global_gain_slider(gain, window, cx);
-                        let msg = if connected {
-                            view.strings().toast_device_synced
-                        } else {
-                            view.strings().toast_no_device
-                        };
-                        view.set_status_message(msg, cx);
+                        if show_sync_toast {
+                            let msg = if connected {
+                                view.strings().toast_device_synced
+                            } else {
+                                view.strings().toast_no_device
+                            };
+                            view.set_status_message(msg, cx);
+                        }
                     }
                     Err(err) => {
                         view.set_error_message(format!("Status error: {err}"), cx);
@@ -1785,21 +1890,27 @@ impl MoondropAppView {
         let before = self.current_peq_snapshot();
         self.snapshot_peq_curve_before_change();
         self.peq_bands = auto_eq_to_target(&self.peq_stock_fr_db, &target.points_db, &freqs);
-        let auto_pre = calculate_auto_pre_gain_db(&self.peq_bands);
-        self.sync_pre_gain_slider(auto_pre, window, cx);
+        let auto_pre = self
+            .backend
+            .compute_auto_pre_gain_if_enabled(&self.peq_bands);
+        if let Some(db) = auto_pre {
+            self.sync_pre_gain_slider(db, window, cx);
+        }
         self.peq_fr_mode = true;
         self.peq_show_target_fr = true;
         self.peq_target_curve_id = Some(target.id.clone());
         let after = self.current_peq_snapshot();
         self.peq_history.push(before, &after);
         self.peq_dirty = true;
-        self.set_status_message(
+        let msg = if let Some(db) = auto_pre {
             format!(
-                "AutoEQ fitted to {} (Auto Pre-Gain {auto_pre:.1} dB)",
+                "AutoEQ fitted to {} (Auto Pre-Gain {db:.1} dB)",
                 target.name
-            ),
-            cx,
-        );
+            )
+        } else {
+            format!("AutoEQ fitted to {}", target.name)
+        };
+        self.set_status_message(msg, cx);
     }
 
     /// Copies the current 8-band PEQ settings to the system clipboard in Equalizer APO format.
@@ -1832,7 +1943,11 @@ impl MoondropAppView {
                 let before = self.current_peq_snapshot();
                 self.snapshot_peq_curve_before_change();
                 self.peq_bands = bands;
-                let next_pre = pre_opt.unwrap_or_else(|| calculate_auto_pre_gain_db(&bands));
+                let next_pre = pre_opt.unwrap_or_else(|| {
+                    self.backend
+                        .compute_auto_pre_gain_if_enabled(&bands)
+                        .unwrap_or(self.peq_pre_gain_db)
+                });
                 self.sync_pre_gain_slider(next_pre, window, cx);
                 let after = self.current_peq_snapshot();
                 self.peq_history.push(before, &after);
@@ -2168,26 +2283,32 @@ impl MoondropAppView {
                             let after = view.current_peq_snapshot();
                             view.peq_history.push(before, &after);
                             view.peq_dirty = false;
-                            view.set_status_message(
-                                format!(
-                                    "Flashed \"{title}\" (Auto Pre-Gain {applied_pre:.1} dB)"
-                                ),
-                                cx,
-                            );
+                            let msg = if view.auto_pre_gain_enabled {
+                                format!("Flashed \"{title}\" (Auto Pre-Gain {applied_pre:.1} dB)")
+                            } else {
+                                format!("Flashed \"{title}\"")
+                            };
+                            view.set_status_message(msg, cx);
                         } else {
-                            let auto_pre = crate::peq::calculate_auto_pre_gain_db(&view.peq_bands);
-                            view.sync_pre_gain_slider(auto_pre, window, cx);
+                            let auto_pre = view
+                                .backend
+                                .compute_auto_pre_gain_if_enabled(&view.peq_bands);
+                            if let Some(db) = auto_pre {
+                                view.sync_pre_gain_slider(db, window, cx);
+                            }
                             let after = view.current_peq_snapshot();
                             view.peq_history.push(before, &after);
                             view.peq_dirty = true;
                             view.active_tab = NavTab::Peq;
                             view.tab_transition_gen = view.tab_transition_gen.wrapping_add(1);
-                            view.set_status_message(
+                            let msg = if let Some(db) = auto_pre {
                                 format!(
-                                    "Loaded \"{title}\" into PEQ editor (Auto Pre-Gain {auto_pre:.1} dB)"
-                                ),
-                                cx,
-                            );
+                                    "Loaded \"{title}\" into PEQ editor (Auto Pre-Gain {db:.1} dB)"
+                                )
+                            } else {
+                                format!("Loaded \"{title}\" into PEQ editor")
+                            };
+                            view.set_status_message(msg, cx);
                         }
                     }
                     Err(err) => {
@@ -2328,16 +2449,22 @@ impl MoondropAppView {
                         for (i, b) in bands.into_iter().take(RAYS_PEQ_BAND_COUNT).enumerate() {
                             view.peq_bands[i] = b;
                         }
-                        let auto_pre = crate::peq::calculate_auto_pre_gain_db(&view.peq_bands);
-                        view.sync_pre_gain_slider(auto_pre, window, cx);
+                        let auto_pre = view
+                            .backend
+                            .compute_auto_pre_gain_if_enabled(&view.peq_bands);
+                        if let Some(db) = auto_pre {
+                            view.sync_pre_gain_slider(db, window, cx);
+                        }
                         let after = view.current_peq_snapshot();
                         view.peq_history.push(before, &after);
                         view.peq_loaded_from_device = true;
                         view.peq_dirty = false;
-                        view.set_status_message(
-                            format!("Active saved preset: {title} (Pre-Gain {auto_pre:.1} dB)"),
-                            cx,
-                        );
+                        let msg = if let Some(db) = auto_pre {
+                            format!("Active saved preset: {title} (Pre-Gain {db:.1} dB)")
+                        } else {
+                            format!("Active saved preset: {title}")
+                        };
+                        view.set_status_message(msg, cx);
                     }
                     Err(err) => {
                         view.device_status.active_eq_index = prev_eq;
@@ -2378,8 +2505,12 @@ impl MoondropAppView {
         {
             self.peq_bands[i] = b;
         }
-        let auto_pre = crate::peq::calculate_auto_pre_gain_db(&self.peq_bands);
-        self.sync_pre_gain_slider(auto_pre, window, cx);
+        let auto_pre = self
+            .backend
+            .compute_auto_pre_gain_if_enabled(&self.peq_bands);
+        if let Some(db) = auto_pre {
+            self.sync_pre_gain_slider(db, window, cx);
+        }
         let after = self.current_peq_snapshot();
         self.peq_history.push(before, &after);
         self.peq_loaded_from_device = true;
@@ -2388,13 +2519,15 @@ impl MoondropAppView {
         self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
         self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.main_smooth_scroll.reset();
-        self.set_status_message(
+        let msg = if let Some(db) = auto_pre {
             format!(
-                "Loaded \"{}\" into PEQ editor (Auto Pre-Gain {auto_pre:.1} dB)",
+                "Loaded \"{}\" into PEQ editor (Auto Pre-Gain {db:.1} dB)",
                 preset.title
-            ),
-            cx,
-        );
+            )
+        } else {
+            format!("Loaded \"{}\" into PEQ editor", preset.title)
+        };
+        self.set_status_message(msg, cx);
     }
 
     // --- Auto Game Mode actions ---
@@ -2642,18 +2775,107 @@ impl MoondropAppView {
 
     // --- Settings & Live Tray Icon Editor actions ---
 
+    pub(crate) fn set_animations_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let actual = self.backend.set_animations_enabled(enabled);
+        self.animations_enabled = actual;
+        apply_animations_preference(actual, cx);
+        let s = self.strings();
+        let msg = if actual {
+            s.toast_animations_on
+        } else {
+            s.toast_animations_off
+        };
+        self.set_status_message(msg, cx);
+    }
+
+    pub(crate) fn set_sidebar_collapsed_pref(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = self.backend.set_sidebar_collapsed(collapsed);
+        self.sidebar_toggle_gen = self.sidebar_toggle_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn set_default_tab(&mut self, tab: DefaultTab, cx: &mut Context<Self>) {
+        let actual = self.backend.set_default_tab(tab);
+        self.default_tab = actual;
+        let s = self.strings();
+        let tab_label = nav_tab_for_default(actual).localized_label(s);
+        let msg = self.language.format_toast_default_tab(tab_label);
+        self.set_status_message(msg, cx);
+    }
+
+    pub(crate) fn set_auto_pre_gain_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let actual = self.backend.set_auto_pre_gain_enabled(enabled);
+        self.auto_pre_gain_enabled = actual;
+        let s = self.strings();
+        let msg = if actual {
+            s.toast_auto_pre_gain_on
+        } else {
+            s.toast_auto_pre_gain_off
+        };
+        self.set_status_message(msg, cx);
+    }
+
+    pub(crate) fn set_game_poll_interval_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        let actual = self.backend.set_game_poll_interval_secs(secs);
+        self.game_poll_interval_secs = actual;
+        let msg = self.language.format_toast_game_interval(actual);
+        self.set_status_message(msg, cx);
+    }
+
+    pub(crate) fn set_game_switch_toast_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let actual = self.backend.set_game_switch_toast_enabled(enabled);
+        self.game_switch_toast_enabled = actual;
+        let s = self.strings();
+        let msg = if actual {
+            s.toast_game_toast_on
+        } else {
+            s.toast_game_toast_off
+        };
+        self.set_status_message(msg, cx);
+    }
+
+    pub(crate) fn open_config_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = self.backend.data_dir_path();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(target_os = "windows")]
+        let spawn_res = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        #[cfg(target_os = "macos")]
+        let spawn_res = std::process::Command::new("open").arg(&dir).spawn();
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let spawn_res = std::process::Command::new("xdg-open").arg(&dir).spawn();
+
+        match spawn_res {
+            Ok(_) => {
+                let msg = self.strings().toast_opened_config_folder;
+                self.set_status_message(msg, cx);
+            }
+            Err(err) => self.set_error_message(format!("Open folder failed: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn reset_preferences_to_defaults(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _defaults = self.backend.reset_preferences_to_defaults();
+        self.settings_confirm_reset = false;
+        self.sync_preferences_from_backend(window, cx);
+        let msg = self.strings().toast_prefs_reset;
+        self.set_status_message(msg, cx);
+    }
+
     pub(crate) fn set_autostart_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         match self.backend.set_autostart_enabled(enabled) {
             Ok(actual) => {
                 self.autostart_enabled = actual;
-                self.set_status_message(
-                    if actual {
-                        "Start with Windows (Minimized) enabled"
-                    } else {
-                        "Start with Windows disabled"
-                    },
-                    cx,
-                );
+                let s = self.strings();
+                let msg = if actual {
+                    s.toast_autostart_on
+                } else {
+                    s.toast_autostart_off
+                };
+                self.set_status_message(msg, cx);
             }
             Err(err) => self.set_status_message(format!("Autostart error: {err}"), cx),
         }
@@ -2662,14 +2884,13 @@ impl MoondropAppView {
     pub(crate) fn set_lightweight_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let actual = self.backend.set_lightweight_mode(enabled);
         self.lightweight_mode = actual;
-        self.set_status_message(
-            if actual {
-                "Lightweight Mode on: closing window hides to tray"
-            } else {
-                "Lightweight Mode off: closing window exits app"
-            },
-            cx,
-        );
+        let s = self.strings();
+        let msg = if actual {
+            s.toast_lightweight_on
+        } else {
+            s.toast_lightweight_off
+        };
+        self.set_status_message(msg, cx);
     }
 
     pub(crate) fn set_icon_shape(&mut self, shape: IconShape, cx: &mut Context<Self>) {
@@ -2698,7 +2919,8 @@ impl MoondropAppView {
                 if let Some(tx) = &self.tray_icon_tx {
                     let _ = tx.send(img);
                 }
-                self.set_status_message("Custom tray icon saved & applied", cx);
+                let msg = self.strings().toast_icon_applied;
+                self.set_status_message(msg, cx);
             }
             Err(err) => {
                 self.set_status_message(format!("Failed to save tray icon: {err}"), cx);
@@ -2713,7 +2935,8 @@ impl MoondropAppView {
                 if let Some(tx) = &self.tray_icon_tx {
                     let _ = tx.send(default_img);
                 }
-                self.set_status_message("Restored default MOONDROP crescent tray icon", cx);
+                let msg = self.strings().toast_icon_reset;
+                self.set_status_message(msg, cx);
             }
             Err(err) => {
                 self.set_status_message(format!("Failed to reset tray icon: {err}"), cx);

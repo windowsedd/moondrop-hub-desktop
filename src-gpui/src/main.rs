@@ -363,9 +363,14 @@ fn main() {
                             dirty.store(true, Ordering::Release);
                         }
                     }
-                    // Sleep 2s in 4x500ms increments so shutdown is responsive.
-                    for _ in 0..4 {
+                    // Sleep `game_poll_interval_secs` in 500ms increments so shutdown and live interval changes stay responsive.
+                    let interval_secs = watcher_backend.game_poll_interval_secs();
+                    let ticks = (interval_secs * 2).max(2);
+                    for _ in 0..ticks {
                         if !running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if watcher_backend.game_poll_interval_secs() < interval_secs {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(500));
@@ -381,6 +386,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::apply_dark_theme(cx);
+            ui::apply_animations_preference(backend.is_animations_enabled(), cx);
 
             let initial_icon = backend.load_tray_icon();
             let tray_slot = Rc::new(RefCell::new(match TrayController::new(&initial_icon) {
@@ -561,7 +567,13 @@ fn main() {
                         let main_win = poll_coord.borrow().main_window.clone();
                         if let Some((handle, view)) = main_win {
                             let _ = handle.update(cx, |_, window, cx| {
-                                view.update(cx, |v, cx| v.refresh_all(window, cx));
+                                view.update(cx, |v, cx| {
+                                    if game_dirty {
+                                        v.on_game_detector_update(window, cx);
+                                    } else {
+                                        v.refresh_all(window, cx);
+                                    }
+                                });
                             });
                         }
                         let backup_win = poll_coord.borrow().backup_webview_window.clone();

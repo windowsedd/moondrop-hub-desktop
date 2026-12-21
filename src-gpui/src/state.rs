@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::autostart;
@@ -19,11 +19,12 @@ use crate::icon::{
     load_saved_icon_from, render_default_moondrop_icon, reset_saved_icon_in, save_icon_to,
     RgbaImage,
 };
-use crate::paths::app_data_dir;
-use crate::peq::{PeqBand, RAYS_PEQ_INDEX};
+use crate::paths::{app_data_dir, APP_DATA_FOLDER};
+use crate::peq::{calculate_auto_pre_gain_db, PeqBand, RAYS_PEQ_INDEX};
 use crate::saved_presets::{
-    find_official_game_preset, load_saved_presets_from, official_game_presets,
-    save_saved_presets_to, SavedPreset, SavedPresetsStore,
+    find_official_game_preset, load_saved_presets_from, normalize_game_poll_interval_secs,
+    official_game_presets, save_saved_presets_to, AppPreferences, DefaultTab, SavedPreset,
+    SavedPresetsStore,
 };
 
 /// Static catalog entry describing a MOONDROP hardware EQ preset.
@@ -88,12 +89,23 @@ pub fn preset_short_name(index: u8) -> &'static str {
     }
 }
 
+/// Event recorded whenever Auto Game Mode automatically switches or reverts the active EQ preset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameSwitchEvent {
+    pub game_name: Option<String>,
+    pub preset_index: u8,
+    pub saved_preset_id: Option<String>,
+    pub reverted: bool,
+}
+
 /// Thread-safe backend shared between the GPUI main window, tray popover, and game detector worker.
 pub struct AppBackend {
     hid: Mutex<HidManager>,
     game: Mutex<GameWatcherState>,
     saved_presets: Mutex<SavedPresetsStore>,
     lightweight_mode: AtomicBool,
+    game_poll_interval_secs: AtomicU64,
+    last_game_switch: Mutex<Option<GameSwitchEvent>>,
     data_dir: Option<PathBuf>,
 }
 
@@ -116,13 +128,25 @@ impl AppBackend {
             .as_deref()
             .map(load_saved_presets_from)
             .unwrap_or_default();
+        let poll_secs =
+            normalize_game_poll_interval_secs(saved_store.preferences.game_poll_interval_secs);
         Self {
             hid: Mutex::new(hid),
             game: Mutex::new(GameWatcherState::new(config)),
             saved_presets: Mutex::new(saved_store),
             lightweight_mode: AtomicBool::new(false),
+            game_poll_interval_secs: AtomicU64::new(poll_secs),
+            last_game_switch: Mutex::new(None),
             data_dir,
         }
+    }
+
+    /// Returns the active configuration directory path (`%APPDATA%\com.moondroplab.hub\`).
+    pub fn data_dir_path(&self) -> PathBuf {
+        self.data_dir
+            .clone()
+            .or_else(app_data_dir)
+            .unwrap_or_else(|| PathBuf::from(APP_DATA_FOLDER))
     }
 
     fn persist_game_config(&self, config: &GameModeConfig) {
@@ -189,8 +213,14 @@ impl AppBackend {
         bands: &[PeqBand],
         save_flash: bool,
     ) -> Result<f32, HidError> {
+        let auto_pre = self.is_auto_pre_gain_enabled();
         let mut mgr = self.hid.lock().map_err(|_| HidError::StateLockPoisoned)?;
-        let applied_pre = mgr.write_peq_bands_with_auto_pre_gain(bands, save_flash)?;
+        let applied_pre = if auto_pre {
+            mgr.write_peq_bands_with_auto_pre_gain(bands, save_flash)?
+        } else {
+            mgr.write_peq_bands(bands, save_flash)?;
+            mgr.read_pre_gain().unwrap_or(0.0)
+        };
         drop(mgr);
         if save_flash {
             if let Ok(mut store) = self.saved_presets.lock() {
@@ -200,6 +230,16 @@ impl AppBackend {
             }
         }
         Ok(applied_pre)
+    }
+
+    /// Returns the calculated anti-clipping auto Pre-Gain (dB) when `auto_pre_gain_enabled` is on,
+    /// or `None` when the user disabled automatic anti-clipping scaling in Settings.
+    pub fn compute_auto_pre_gain_if_enabled(&self, bands: &[PeqBand]) -> Option<f32> {
+        if self.is_auto_pre_gain_enabled() {
+            Some(calculate_auto_pre_gain_db(bands))
+        } else {
+            None
+        }
     }
 
     /// Writes 8 PEQ bands + explicit `pre_gain_db` to live DSP RAM without saving to flash
@@ -214,11 +254,22 @@ impl AppBackend {
     /// Builds a complete versioned JSON backup of user settings, Custom EQ, favourites,
     /// saved presets, and Auto Game Mode mappings.
     pub fn export_user_backup(&self, custom_peq: Option<CustomPeqBackup>) -> UserBackup {
-        let (favourites, saved_presets) = self
+        let (favourites, saved_presets, preferences, sidebar_collapsed) = self
             .saved_presets
             .lock()
-            .map(|s| (s.favorites.clone(), s.presets.clone()))
-            .unwrap_or_default();
+            .map(|s| {
+                let mut prefs = s.preferences.clone();
+                if prefs.language.is_none() {
+                    prefs.language = s.language;
+                }
+                (
+                    s.favorites.clone(),
+                    s.presets.clone(),
+                    Some(prefs),
+                    Some(s.sidebar_collapsed),
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), Vec::new(), None, None));
         let (game_mappings, game_mode_enabled, game_mode_revert_on_exit, game_mode_default_preset) =
             self.game
                 .lock()
@@ -242,13 +293,15 @@ impl AppBackend {
             game_mode_enabled,
             game_mode_revert_on_exit,
             game_mode_default_preset_index: game_mode_default_preset,
+            preferences,
+            sidebar_collapsed,
         }
     }
 
-    /// Applies a validated `UserBackup` cleanly to saved presets, favourites, and Auto Game Mode
+    /// Applies a validated `UserBackup` cleanly to saved presets, favourites, preferences, and Auto Game Mode
     /// rules, persisting all updates to `%APPDATA%\com.moondroplab.hub\`.
     pub fn import_user_backup(&self, backup: &UserBackup) -> Result<BackupImportSummary, HidError> {
-        // 1. Merge saved presets & favourites (preserving order from backup, keeping any existing
+        // 1. Merge saved presets, favourites & optional preferences (preserving existing
         //    entries not overwritten by ID so users never lose data unexpectedly).
         let (saved_presets_count, favourites_count) = {
             let mut store = self
@@ -260,6 +313,16 @@ impl AppBackend {
             }
             for fav in backup.favourites.iter().rev() {
                 store.add_favorite(fav);
+            }
+            if let Some(ref prefs) = backup.preferences {
+                let clean = prefs.clone().sanitized();
+                self.game_poll_interval_secs
+                    .store(clean.game_poll_interval_secs, Ordering::Relaxed);
+                store.language = clean.language;
+                store.preferences = clean;
+            }
+            if let Some(collapsed) = backup.sidebar_collapsed {
+                store.sidebar_collapsed = collapsed;
             }
             self.persist_saved_presets(&store);
             (backup.saved_presets.len(), backup.favourites.len())
@@ -373,23 +436,145 @@ impl AppBackend {
         collapsed
     }
 
+    // --- Persisted Application Preferences ---
+
+    pub fn preferences(&self) -> AppPreferences {
+        self.saved_presets
+            .lock()
+            .map(|s| s.preferences.clone())
+            .unwrap_or_default()
+    }
+
     pub fn language(&self) -> Language {
         self.saved_presets
             .lock()
             .ok()
-            .and_then(|s| s.language)
+            .and_then(|s| s.preferences.language.or(s.language))
             .unwrap_or_else(detect_system_language)
     }
 
     pub fn set_language(&self, lang: Language) -> Language {
         if let Ok(mut store) = self.saved_presets.lock() {
-            if store.language != Some(lang) {
+            if store.language != Some(lang) || store.preferences.language != Some(lang) {
                 store.language = Some(lang);
+                store.preferences.language = Some(lang);
                 self.persist_saved_presets(&store);
             }
             return lang;
         }
         lang
+    }
+
+    pub fn is_animations_enabled(&self) -> bool {
+        self.saved_presets
+            .lock()
+            .map(|s| s.preferences.animations_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn set_animations_enabled(&self, enabled: bool) -> bool {
+        if let Ok(mut store) = self.saved_presets.lock() {
+            if store.preferences.animations_enabled != enabled {
+                store.preferences.animations_enabled = enabled;
+                self.persist_saved_presets(&store);
+            }
+            return store.preferences.animations_enabled;
+        }
+        enabled
+    }
+
+    pub fn default_tab(&self) -> DefaultTab {
+        self.saved_presets
+            .lock()
+            .map(|s| s.preferences.default_tab)
+            .unwrap_or_default()
+    }
+
+    pub fn set_default_tab(&self, tab: DefaultTab) -> DefaultTab {
+        if let Ok(mut store) = self.saved_presets.lock() {
+            if store.preferences.default_tab != tab {
+                store.preferences.default_tab = tab;
+                self.persist_saved_presets(&store);
+            }
+            return store.preferences.default_tab;
+        }
+        tab
+    }
+
+    pub fn is_auto_pre_gain_enabled(&self) -> bool {
+        self.saved_presets
+            .lock()
+            .map(|s| s.preferences.auto_pre_gain_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn set_auto_pre_gain_enabled(&self, enabled: bool) -> bool {
+        if let Ok(mut store) = self.saved_presets.lock() {
+            if store.preferences.auto_pre_gain_enabled != enabled {
+                store.preferences.auto_pre_gain_enabled = enabled;
+                self.persist_saved_presets(&store);
+            }
+            return store.preferences.auto_pre_gain_enabled;
+        }
+        enabled
+    }
+
+    pub fn game_poll_interval_secs(&self) -> u64 {
+        normalize_game_poll_interval_secs(self.game_poll_interval_secs.load(Ordering::Relaxed))
+    }
+
+    pub fn set_game_poll_interval_secs(&self, secs: u64) -> u64 {
+        let normalized = normalize_game_poll_interval_secs(secs);
+        self.game_poll_interval_secs
+            .store(normalized, Ordering::Relaxed);
+        if let Ok(mut store) = self.saved_presets.lock() {
+            if store.preferences.game_poll_interval_secs != normalized {
+                store.preferences.game_poll_interval_secs = normalized;
+                self.persist_saved_presets(&store);
+            }
+        }
+        normalized
+    }
+
+    pub fn is_game_switch_toast_enabled(&self) -> bool {
+        self.saved_presets
+            .lock()
+            .map(|s| s.preferences.game_switch_toast_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn set_game_switch_toast_enabled(&self, enabled: bool) -> bool {
+        if let Ok(mut store) = self.saved_presets.lock() {
+            if store.preferences.game_switch_toast_enabled != enabled {
+                store.preferences.game_switch_toast_enabled = enabled;
+                self.persist_saved_presets(&store);
+            }
+            return store.preferences.game_switch_toast_enabled;
+        }
+        enabled
+    }
+
+    /// Resets UI and behavior preferences to factory defaults while preserving all saved presets,
+    /// pinned favourites, and Auto Game Mode rules.
+    pub fn reset_preferences_to_defaults(&self) -> AppPreferences {
+        let defaults = AppPreferences::default();
+        self.game_poll_interval_secs
+            .store(defaults.game_poll_interval_secs, Ordering::Relaxed);
+        if let Ok(mut store) = self.saved_presets.lock() {
+            store.preferences = defaults.clone();
+            store.language = None;
+            store.sidebar_collapsed = false;
+            self.persist_saved_presets(&store);
+        }
+        defaults
+    }
+
+    /// Takes the most recent Auto Game Mode preset switch event (if any) for toast notification.
+    pub fn take_pending_game_switch_event(&self) -> Option<GameSwitchEvent> {
+        self.last_game_switch
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     pub fn save_preset(&self, preset: SavedPreset) -> Result<Vec<SavedPreset>, HidError> {
@@ -445,9 +630,14 @@ impl AppBackend {
                 })?
         };
 
+        let auto_pre = self.is_auto_pre_gain_enabled();
         let status = {
             let mut mgr = self.hid.lock().map_err(|_| HidError::StateLockPoisoned)?;
-            mgr.write_peq_bands_with_auto_pre_gain(&bands, true)?;
+            if auto_pre {
+                mgr.write_peq_bands_with_auto_pre_gain(&bands, true)?;
+            } else {
+                mgr.write_peq_bands(&bands, true)?;
+            }
             mgr.get_status()?
         };
 
@@ -645,7 +835,7 @@ impl AppBackend {
         running: &HashSet<String>,
         apply_target: impl FnOnce(&GamePresetTarget) -> bool,
     ) -> Option<(Option<u8>, bool)> {
-        let (target_preset, changed_detection) = {
+        let (target_preset, changed_detection, detected_name, reverted) = {
             let mut watcher = self.game.lock().ok()?;
             if !watcher.config.enabled {
                 return None;
@@ -653,16 +843,30 @@ impl AppBackend {
             let prev_detected = watcher.detected_exe.clone();
             let target = watcher.evaluate_processes(fg_exe, running, None);
             let changed = watcher.detected_exe != prev_detected;
-            (target, changed)
+            let detected_name = watcher
+                .detected_game_name
+                .clone()
+                .or_else(|| watcher.detected_exe.clone());
+            let reverted = watcher.detected_exe.is_none();
+            (target, changed, detected_name, reverted)
         };
 
         let mut applied_preset = None;
         if let Some(target) = target_preset {
             if apply_target(&target) {
-                applied_preset = Some(match target {
-                    GamePresetTarget::Hardware(idx) => idx,
-                    GamePresetTarget::SavedPreset(_) => RAYS_PEQ_INDEX,
-                });
+                let (preset_index, saved_preset_id) = match &target {
+                    GamePresetTarget::Hardware(idx) => (*idx, None),
+                    GamePresetTarget::SavedPreset(id) => (RAYS_PEQ_INDEX, Some(id.clone())),
+                };
+                applied_preset = Some(preset_index);
+                if let Ok(mut slot) = self.last_game_switch.lock() {
+                    *slot = Some(GameSwitchEvent {
+                        game_name: detected_name,
+                        preset_index,
+                        saved_preset_id,
+                        reverted,
+                    });
+                }
             } else if let Ok(mut watcher) = self.game.lock() {
                 if watcher.last_applied_target.as_ref() == Some(&target) {
                     watcher.last_applied_target = None;
@@ -902,5 +1106,109 @@ mod tests {
             assert_eq!(reloaded2.language(), Language::ZhHans);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_backend_preferences_persist_wire_auto_pre_gain_and_reset_preserves_user_data() {
+        let dir = unique_temp_dir("prefs_backend");
+        let mut bands = crate::peq::default_flat_bands();
+        bands[0].gain = 6.0;
+
+        {
+            let backend = AppBackend::new_with_data_dir(
+                HidManager::new_with_empty_bus_for_test().unwrap(),
+                Some(dir.clone()),
+            );
+            let saved = SavedPreset {
+                id: "keep-me".to_string(),
+                title: "Keep Me".to_string(),
+                author: "User".to_string(),
+                desc: "Preserve on reset".to_string(),
+                source: "Custom".to_string(),
+                tags: vec![],
+                bands: bands.to_vec(),
+            };
+            backend.save_preset_and_favorite(saved).unwrap();
+            backend.upsert_game_rule("cs2.exe", "CS2", 3, true).unwrap();
+
+            assert_eq!(backend.set_language(Language::Ja), Language::Ja);
+            assert!(!backend.set_animations_enabled(false));
+            assert_eq!(
+                backend.set_default_tab(DefaultTab::AutoGame),
+                DefaultTab::AutoGame
+            );
+            assert!(backend.set_sidebar_collapsed(true));
+            assert!(backend.compute_auto_pre_gain_if_enabled(&bands).unwrap() < 0.0);
+            assert!(!backend.set_auto_pre_gain_enabled(false));
+            assert_eq!(backend.compute_auto_pre_gain_if_enabled(&bands), None);
+            assert_eq!(backend.set_game_poll_interval_secs(5), 5);
+            assert_eq!(backend.game_poll_interval_secs(), 5);
+            assert!(!backend.set_game_switch_toast_enabled(false));
+        }
+
+        {
+            let reloaded = AppBackend::new_with_data_dir(
+                HidManager::new_with_empty_bus_for_test().unwrap(),
+                Some(dir.clone()),
+            );
+            assert_eq!(reloaded.language(), Language::Ja);
+            assert!(!reloaded.is_animations_enabled());
+            assert_eq!(reloaded.default_tab(), DefaultTab::AutoGame);
+            assert!(reloaded.is_sidebar_collapsed());
+            assert!(!reloaded.is_auto_pre_gain_enabled());
+            assert_eq!(reloaded.game_poll_interval_secs(), 5);
+            assert!(!reloaded.is_game_switch_toast_enabled());
+
+            // Backup export & import includes preferences
+            let backup = reloaded.export_user_backup(None);
+            assert_eq!(
+                backup.preferences.as_ref().unwrap().language,
+                Some(Language::Ja)
+            );
+            assert_eq!(backup.sidebar_collapsed, Some(true));
+
+            let defaults = reloaded.reset_preferences_to_defaults();
+            assert_eq!(defaults, AppPreferences::default());
+            assert!(reloaded.is_animations_enabled());
+            assert_eq!(reloaded.default_tab(), DefaultTab::Presets);
+            assert!(!reloaded.is_sidebar_collapsed());
+            assert!(reloaded.is_auto_pre_gain_enabled());
+            assert_eq!(reloaded.game_poll_interval_secs(), 3);
+            assert!(reloaded.is_game_switch_toast_enabled());
+            assert_eq!(reloaded.saved_presets().len(), 1);
+            assert_eq!(reloaded.favorites().len(), 1);
+            assert_eq!(reloaded.game_mode_status().unwrap().rules.len(), 1);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_game_detector_records_game_switch_event_for_notifications() {
+        let hid = HidManager::new_with_empty_bus_for_test().unwrap();
+        let backend = AppBackend::new_with_data_dir(hid, None);
+        backend.set_game_mode_enabled(true).unwrap();
+        backend
+            .upsert_game_rule("cs2.exe", "Counter-Strike 2", 3, true)
+            .unwrap();
+
+        let mut running = HashSet::new();
+        running.insert("cs2.exe".to_string());
+        let _ = backend.poll_game_detector_using(Some("cs2.exe"), &running, |_| true);
+        let ev = backend
+            .take_pending_game_switch_event()
+            .expect("switch event");
+        assert_eq!(ev.game_name.as_deref(), Some("Counter-Strike 2"));
+        assert_eq!(ev.preset_index, 3);
+        assert!(!ev.reverted);
+        assert!(backend.take_pending_game_switch_event().is_none());
+
+        running.clear();
+        let _ = backend.poll_game_detector_using(None, &running, |_| true);
+        let rev = backend
+            .take_pending_game_switch_event()
+            .expect("revert event");
+        assert!(rev.reverted);
+        assert_eq!(rev.preset_index, 0);
     }
 }

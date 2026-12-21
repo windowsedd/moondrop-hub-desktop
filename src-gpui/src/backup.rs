@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::game_detector::{normalize_exe_name, GameRule};
 use crate::peq::{default_flat_bands, PeqBand, RAYS_PEQ_BAND_COUNT};
-use crate::saved_presets::{find_official_game_preset, parse_hardware_favorite_key, SavedPreset};
+use crate::saved_presets::{
+    find_official_game_preset, parse_hardware_favorite_key, AppPreferences, SavedPreset,
+};
 
 /// Current version of the MOONDROP Hub Desktop JSON backup schema.
 pub const BACKUP_SCHEMA_VERSION: u32 = 1;
@@ -79,6 +81,10 @@ pub struct UserBackup {
     pub game_mode_revert_on_exit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_mode_default_preset_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<AppPreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_collapsed: Option<bool>,
 }
 
 /// Summary returned after successfully importing a `UserBackup`.
@@ -200,6 +206,8 @@ pub fn parse_backup_json(raw: &str) -> Result<UserBackup, String> {
         "gameModeEnabled",
         "gameModeRevertOnExit",
         "gameModeDefaultPresetIndex",
+        "preferences",
+        "sidebarCollapsed",
     ];
     if !RECOGNIZED_KEYS.iter().any(|k| obj.contains_key(*k)) {
         return Err("JSON file is not a MOONDROP Hub backup".to_string());
@@ -279,6 +287,10 @@ pub fn parse_backup_json(raw: &str) -> Result<UserBackup, String> {
         parsed.schema_version = BACKUP_SCHEMA_VERSION;
     }
 
+    if let Some(prefs) = parsed.preferences.take() {
+        parsed.preferences = Some(prefs.sanitized());
+    }
+
     Ok(parsed)
 }
 
@@ -320,6 +332,8 @@ mod tests {
             game_mode_enabled: Some(true),
             game_mode_revert_on_exit: Some(true),
             game_mode_default_preset_index: Some(0),
+            preferences: Some(AppPreferences::default()),
+            sidebar_collapsed: Some(false),
         }
     }
 

@@ -5,9 +5,97 @@ use serde::{Deserialize, Serialize};
 
 use crate::community::parse_shared_filter_type;
 use crate::error::HidError;
-use crate::i18n::Language;
+use crate::i18n::{detect_system_language, Language};
 use crate::paths::saved_presets_path_in;
 use crate::peq::{default_flat_bands, PeqBand, RAYS_PEQ_BAND_COUNT};
+
+/// Supported polling intervals (in seconds) for the Auto Game Mode background watcher.
+pub const GAME_POLL_INTERVAL_OPTIONS: [u64; 4] = [2, 3, 5, 10];
+/// Default polling interval (in seconds) for Auto Game Mode.
+pub const DEFAULT_GAME_POLL_INTERVAL_SECS: u64 = 3;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_game_poll_interval_secs() -> u64 {
+    DEFAULT_GAME_POLL_INTERVAL_SECS
+}
+
+/// Normalizes any persisted or user-supplied polling interval into one of the supported options (`2, 3, 5, 10`).
+pub fn normalize_game_poll_interval_secs(secs: u64) -> u64 {
+    match secs {
+        0..=2 => 2,
+        3..=4 => 3,
+        5..=7 => 5,
+        _ => 10,
+    }
+}
+
+/// Default initial page opened when launching MOONDROP Hub Desktop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DefaultTab {
+    #[default]
+    Presets,
+    CustomEq,
+    Community,
+    AutoGame,
+}
+
+impl DefaultTab {
+    pub const ALL: [DefaultTab; 4] = [
+        DefaultTab::Presets,
+        DefaultTab::CustomEq,
+        DefaultTab::Community,
+        DefaultTab::AutoGame,
+    ];
+}
+
+/// Persisted user application preferences (backward-compatible via `#[serde(default)]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreferences {
+    #[serde(default, alias = "locale", skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
+    #[serde(default = "default_true")]
+    pub animations_enabled: bool,
+    #[serde(default)]
+    pub default_tab: DefaultTab,
+    #[serde(default = "default_true")]
+    pub auto_pre_gain_enabled: bool,
+    #[serde(default = "default_game_poll_interval_secs")]
+    pub game_poll_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub game_switch_toast_enabled: bool,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            language: None,
+            animations_enabled: true,
+            default_tab: DefaultTab::Presets,
+            auto_pre_gain_enabled: true,
+            game_poll_interval_secs: DEFAULT_GAME_POLL_INTERVAL_SECS,
+            game_switch_toast_enabled: true,
+        }
+    }
+}
+
+impl AppPreferences {
+    /// Returns a sanitized copy with a valid polling interval.
+    pub fn sanitized(mut self) -> Self {
+        self.game_poll_interval_secs =
+            normalize_game_poll_interval_secs(self.game_poll_interval_secs);
+        self
+    }
+
+    /// Resolves the effective UI language, falling back to OS detection if unset.
+    pub fn resolved_language(&self) -> Language {
+        self.language.unwrap_or_else(detect_system_language)
+    }
+}
 
 const OFFICIAL_GAME_PRESETS_JSON: &str = include_str!("../assets/official-game-presets.json");
 
@@ -155,7 +243,7 @@ pub fn parse_hardware_favorite_key(key: &str) -> Option<u8> {
     key.strip_prefix("hw:")?.parse::<u8>().ok()
 }
 
-/// Persistent local library of saved website PEQ presets & user favourites (`saved-presets.json`).
+/// Persistent local library of saved website PEQ presets, user favourites, and preferences (`saved-presets.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedPresetsStore {
@@ -169,6 +257,8 @@ pub struct SavedPresetsStore {
     pub sidebar_collapsed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<Language>,
+    #[serde(default)]
+    pub preferences: AppPreferences,
 }
 
 impl SavedPresetsStore {
@@ -271,6 +361,13 @@ pub fn load_saved_presets_from(data_dir: &Path) -> SavedPresetsStore {
         }
     }
     store.favorites = seen;
+    store.preferences = store.preferences.sanitized();
+    // Keep top-level `language` (v2.0.0 a3f24cc) and `preferences.language` seamlessly in sync.
+    if store.preferences.language.is_none() && store.language.is_some() {
+        store.preferences.language = store.language;
+    } else if store.language.is_none() && store.preferences.language.is_some() {
+        store.language = store.preferences.language;
+    }
     store
 }
 
@@ -421,6 +518,48 @@ mod tests {
         let reloaded = load_saved_presets_from(&dir);
         assert!(reloaded.sidebar_collapsed);
         assert_eq!(reloaded.language, Some(Language::ZhHant));
+        assert_eq!(reloaded.preferences.language, Some(Language::ZhHant));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_default_cleanly_for_legacy_json_and_round_trip() {
+        let dir = unique_temp_dir("prefs_roundtrip");
+        fs::create_dir_all(&dir).unwrap();
+        // Legacy saved-presets.json with top-level language (a3f24cc) and unknown legacy field
+        fs::write(
+            saved_presets_path_in(&dir),
+            r#"{"presets":[],"favorites":["hw:0"],"sidebarCollapsed":false,"language":"ja","legacyUnknown":123}"#,
+        )
+        .unwrap();
+        let mut loaded = load_saved_presets_from(&dir);
+        assert_eq!(loaded.language, Some(Language::Ja));
+        assert_eq!(loaded.preferences.language, Some(Language::Ja));
+        assert!(loaded.preferences.animations_enabled);
+        assert!(loaded.preferences.auto_pre_gain_enabled);
+        assert!(loaded.preferences.game_switch_toast_enabled);
+        assert_eq!(loaded.preferences.default_tab, DefaultTab::Presets);
+        assert_eq!(loaded.preferences.game_poll_interval_secs, 3);
+
+        loaded.preferences.language = Some(Language::ZhHant);
+        loaded.language = Some(Language::ZhHant);
+        loaded.preferences.animations_enabled = false;
+        loaded.preferences.default_tab = DefaultTab::CustomEq;
+        loaded.preferences.auto_pre_gain_enabled = false;
+        loaded.preferences.game_poll_interval_secs = 10;
+        loaded.preferences.game_switch_toast_enabled = false;
+        save_saved_presets_to(&dir, &loaded).unwrap();
+
+        let reloaded = load_saved_presets_from(&dir);
+        assert_eq!(reloaded.preferences, loaded.preferences);
+
+        assert_eq!(normalize_game_poll_interval_secs(0), 2);
+        assert_eq!(normalize_game_poll_interval_secs(2), 2);
+        assert_eq!(normalize_game_poll_interval_secs(3), 3);
+        assert_eq!(normalize_game_poll_interval_secs(5), 5);
+        assert_eq!(normalize_game_poll_interval_secs(10), 10);
+        assert_eq!(normalize_game_poll_interval_secs(99), 10);
 
         let _ = fs::remove_dir_all(&dir);
     }

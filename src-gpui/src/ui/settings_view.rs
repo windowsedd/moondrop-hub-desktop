@@ -3,15 +3,17 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
-    canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, Bounds, Context,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, AnyElement, Bounds,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::i18n::Language;
 use crate::icon::{IconGlyph, IconShape, RgbaImage};
+use crate::saved_presets::{DefaultTab, GAME_POLL_INTERVAL_OPTIONS};
 
-use super::{palette, MoondropAppView};
+use super::presets_view::format_vid_pid;
+use super::{nav_tab_for_default, palette, MoondropAppView};
 
 /// Maximum character count allowed in the custom tray icon badge text.
 pub const MAX_BADGE_TEXT_LEN: usize = 3;
@@ -28,16 +30,16 @@ pub const ACCENT_SWATCHES: [(&str, [u8; 3], u32); 7] = [
 ];
 
 const SHAPE_OPTIONS: [(IconShape, &str); 3] = [
-    (IconShape::Circle, "Circle"),
-    (IconShape::Squircle, "Squircle"),
-    (IconShape::None, "Clear"),
+    (IconShape::Circle, "circle"),
+    (IconShape::Squircle, "squircle"),
+    (IconShape::None, "clear"),
 ];
 
 const GLYPH_OPTIONS: [(IconGlyph, &str); 4] = [
-    (IconGlyph::Headphone, "IEM"),
-    (IconGlyph::Bolt, "Bolt"),
-    (IconGlyph::Wave, "EQ"),
-    (IconGlyph::Text, "Text"),
+    (IconGlyph::Headphone, "iem"),
+    (IconGlyph::Bolt, "bolt"),
+    (IconGlyph::Wave, "eq"),
+    (IconGlyph::Text, "text"),
 ];
 
 /// Sanitizes custom tray badge text: trims surrounding whitespace, strips control characters,
@@ -51,244 +53,355 @@ pub fn sanitize_badge_text(raw: &str) -> String {
         .collect()
 }
 
-/// Renders the Settings & Tray Icon Editor view.
+fn section_card(title: &'static str, subtitle: impl Into<SharedString>) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(rgb(palette::BG_TILE))
+        .border_1()
+        .border_color(rgb(palette::BORDER))
+        .flex()
+        .flex_col()
+        .gap(px(9.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette::TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette::TEXT_SECONDARY))
+                        .child(subtitle.into()),
+                ),
+        )
+}
+
+fn setting_row(
+    title: &'static str,
+    desc: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(13.0))
+        .py(px(9.5))
+        .rounded(px(8.0))
+        .bg(rgb(palette::BG_PANEL))
+        .border_1()
+        .border_color(rgb(palette::BORDER_PANEL))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(220.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette::TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette::TEXT_SECONDARY))
+                        .child(desc.into()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+fn segmented_track(segments: Vec<AnyElement>) -> impl IntoElement {
+    div()
+        .p(px(2.5))
+        .rounded(px(8.0))
+        .bg(rgb(palette::BG_APP))
+        .border_1()
+        .border_color(rgb(palette::BORDER))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0))
+        .children(segments)
+}
+
+fn segment_chip(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    selected: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .px(px(11.0))
+        .py(px(5.0))
+        .rounded(px(5.5))
+        .cursor_pointer()
+        .border_1()
+        .whitespace_nowrap()
+        .text_size(px(11.5))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .when(selected, |el| {
+            el.bg(rgba(palette::ACCENT_SOFT))
+                .border_color(rgba(palette::ACCENT_BORDER_STRONG))
+                .text_color(rgb(palette::ACCENT))
+        })
+        .when(!selected, |el| {
+            el.bg(rgba(0x00000000))
+                .border_color(rgba(0x00000000))
+                .text_color(rgb(palette::TEXT_SECONDARY))
+                .hover(|s| {
+                    s.bg(rgb(palette::BG_TILE))
+                        .text_color(rgb(palette::TEXT_PRIMARY))
+                })
+        })
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
+}
+
+fn about_meta_row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.5))
+        .rounded(px(7.0))
+        .bg(rgb(palette::BG_PANEL))
+        .border_1()
+        .border_color(rgb(palette::BORDER_PANEL))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(rgb(palette::TEXT_SECONDARY))
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette::TEXT_PRIMARY))
+                .child(value.into()),
+        )
+}
+
+/// Renders the expanded 6-card 1Terminal-style Settings Center & Live Tray Icon Editor view.
 pub fn render_settings_view(
     view: &MoondropAppView,
     _window: &mut Window,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
     let s = view.strings();
-    let current_lang = view.language;
+    let active_lang = view.language;
+    let animations_enabled = view.animations_enabled;
+    let sidebar_collapsed = view.sidebar_collapsed;
     let autostart = view.autostart_enabled;
     let lightweight = view.lightweight_mode;
+    let default_tab = view.default_tab;
+    let auto_pre_gain = view.auto_pre_gain_enabled;
+    let poll_interval = view.game_poll_interval_secs;
+    let game_toast = view.game_switch_toast_enabled;
+    let confirm_reset = view.settings_confirm_reset;
+
     let spec = &view.icon_spec;
     let preview_img = view.icon_preview.clone();
     let is_text_glyph = spec.glyph == IconGlyph::Text;
 
+    let config_dir_display = view.backend.data_dir_path().display().to_string();
+    let status = &view.device_status;
+    let device_fw_value = if status.connected {
+        format!("{} · FW {}", status.product_name, status.firmware_version)
+    } else {
+        s.offline.to_string()
+    };
+    let usb_id_value = if status.connected {
+        format_vid_pid(status.vendor_id, status.product_id)
+    } else {
+        "35D8:011B".to_string()
+    };
+
+    // Segmented controls
+    let lang_segments: Vec<AnyElement> = Language::ALL
+        .into_iter()
+        .map(|lang| {
+            let selected = lang == active_lang;
+            segment_chip(
+                SharedString::from(format!("settings-lang-{}", lang.code())),
+                lang.native_name(),
+                selected,
+                cx.listener(move |this, _ev, window, cx| {
+                    this.set_language(lang, window, cx);
+                }),
+            )
+        })
+        .collect();
+
+    let default_tab_segments: Vec<AnyElement> = DefaultTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let selected = tab == default_tab;
+            let label = nav_tab_for_default(tab).localized_label(s);
+            segment_chip(
+                SharedString::from(format!("settings-default-tab-{:?}", tab)),
+                label,
+                selected,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.set_default_tab(tab, cx);
+                }),
+            )
+        })
+        .collect();
+
+    let poll_interval_segments: Vec<AnyElement> = GAME_POLL_INTERVAL_OPTIONS
+        .into_iter()
+        .map(|secs| {
+            let selected = secs == poll_interval;
+            segment_chip(
+                SharedString::from(format!("settings-poll-{secs}s")),
+                format!("{secs}s"),
+                selected,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.set_game_poll_interval_secs(secs, cx);
+                }),
+            )
+        })
+        .collect();
+
     div()
         .w_full()
         .px(px(24.0))
-        .py(px(20.0))
+        .py(px(16.0))
         .flex()
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(12.0))
+        // Page Header
         .child(
             div()
-                .text_size(px(20.0))
+                .text_size(px(19.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette::TEXT_PRIMARY))
                 .child(s.settings_title),
         )
+        // 1. Language & Appearance Card
         .child(
-            // 0. Language Selector Card
-            div()
-                .w_full()
-                .p(px(16.0))
-                .rounded(px(10.0))
-                .bg(rgb(palette::BG_TILE))
-                .border_1()
-                .border_color(rgb(palette::BORDER))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette::TEXT_PRIMARY))
-                                .child(s.settings_lang_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                .child(s.settings_lang_desc),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .children(Language::ALL.into_iter().map(|lang| {
-                            let active = current_lang == lang;
-                            let btn = Button::new(SharedString::from(format!(
-                                "settings-lang-{:?}",
-                                lang
-                            )))
-                            .small()
-                            .label(lang.native_name())
-                            .on_click(cx.listener(
-                                move |this, _ev, window, cx| {
-                                    this.set_language(lang, window, cx);
-                                },
-                            ));
-                            if active {
-                                btn.primary()
-                            } else {
-                                btn.secondary()
-                            }
+            section_card(
+                s.settings_lang_appearance_title,
+                s.settings_lang_appearance_desc,
+            )
+            .child(setting_row(
+                s.settings_lang_title,
+                s.settings_lang_desc,
+                segmented_track(lang_segments),
+            ))
+            .child(setting_row(
+                s.settings_animations_title,
+                s.settings_animations_desc,
+                Switch::new("settings-animations-switch")
+                    .checked(animations_enabled)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.set_animations_enabled(*checked, cx);
+                    })),
+            ))
+            .child(setting_row(
+                s.settings_sidebar_collapsed_title,
+                s.settings_sidebar_collapsed_desc,
+                Switch::new("settings-sidebar-collapsed-switch")
+                    .checked(sidebar_collapsed)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.set_sidebar_collapsed_pref(*checked, cx);
+                    })),
+            )),
+        )
+        // 2. Startup & System Tray Card
+        .child(
+            section_card(s.settings_startup_tray_title, s.settings_startup_tray_desc)
+                .child(setting_row(
+                    s.settings_autostart_title,
+                    s.settings_autostart_desc,
+                    Switch::new("settings-autostart-switch")
+                        .checked(autostart)
+                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                            this.set_autostart_enabled(*checked, cx);
                         })),
-                ),
+                ))
+                .child(setting_row(
+                    s.settings_lightweight_title,
+                    s.settings_lightweight_desc,
+                    Switch::new("settings-lightweight-switch")
+                        .checked(lightweight)
+                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                            this.set_lightweight_mode(*checked, cx);
+                        })),
+                ))
+                .child(setting_row(
+                    s.settings_default_page_title,
+                    s.settings_default_page_desc,
+                    segmented_track(default_tab_segments),
+                )),
         )
+        // 3. Audio & Auto Game Card
         .child(
-            // 1. Behavior Card
-            div()
-                .w_full()
-                .p(px(16.0))
-                .rounded(px(10.0))
-                .bg(rgb(palette::BG_TILE))
-                .border_1()
-                .border_color(rgb(palette::BORDER))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette::TEXT_PRIMARY))
-                                .child(s.settings_behavior_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                .child(s.settings_behavior_desc),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(14.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(palette::BG_PANEL))
-                        .border_1()
-                        .border_color(rgb(palette::BORDER_PANEL))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette::TEXT_PRIMARY))
-                                        .child(s.settings_autostart_title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(palette::TEXT_SECONDARY))
-                                        .child(s.settings_autostart_desc),
-                                ),
-                        )
-                        .child(
-                            Switch::new("settings-autostart-switch")
-                                .checked(autostart)
-                                .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                                    this.set_autostart_enabled(*checked, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(14.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(palette::BG_PANEL))
-                        .border_1()
-                        .border_color(rgb(palette::BORDER_PANEL))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette::TEXT_PRIMARY))
-                                        .child(s.settings_lightweight_title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(palette::TEXT_SECONDARY))
-                                        .child(s.settings_lightweight_desc),
-                                ),
-                        )
-                        .child(
-                            Switch::new("settings-lightweight-switch")
-                                .checked(lightweight)
-                                .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                                    this.set_lightweight_mode(*checked, cx);
-                                })),
-                        ),
-                ),
+            section_card(s.settings_audio_game_title, s.settings_audio_game_desc)
+                .child(setting_row(
+                    s.settings_auto_pre_gain_title,
+                    s.settings_auto_pre_gain_desc,
+                    Switch::new("settings-auto-pre-gain-switch")
+                        .checked(auto_pre_gain)
+                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                            this.set_auto_pre_gain_enabled(*checked, cx);
+                        })),
+                ))
+                .child(setting_row(
+                    s.settings_game_interval_title,
+                    s.settings_game_interval_desc,
+                    segmented_track(poll_interval_segments),
+                ))
+                .child(setting_row(
+                    s.settings_game_toast_title,
+                    s.settings_game_toast_desc,
+                    Switch::new("settings-game-toast-switch")
+                        .checked(game_toast)
+                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                            this.set_game_switch_toast_enabled(*checked, cx);
+                        })),
+                )),
         )
+        // 4. Backup, Data & Maintenance Card
         .child(
-            // 2. Settings, Custom EQ & Favourites JSON Backup Card
-            div()
-                .w_full()
-                .p(px(16.0))
-                .rounded(px(10.0))
-                .bg(rgb(palette::BG_TILE))
-                .border_1()
-                .border_color(rgb(palette::BORDER))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette::TEXT_PRIMARY))
-                                .child(s.settings_backup_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                .child(format!(
-                                    "JSON · {} ★ / {} EQ / {} {}",
-                                    view.favorites.len(),
-                                    view.saved_presets.len(),
-                                    view.game_status.rules.len(),
-                                    s.game_rules_title
-                                )),
-                        ),
-                )
-                .child(
+            section_card(s.settings_backup_title, s.settings_backup_card_desc)
+                .child(setting_row(
+                    s.settings_backup_row_title,
+                    active_lang.format_settings_backup_desc(
+                        view.favorites.len(),
+                        view.saved_presets.len(),
+                        view.game_status.rules.len(),
+                    ),
                     div()
                         .flex()
                         .items_center()
@@ -311,10 +424,61 @@ pub fn render_settings_view(
                                     this.export_backup_via_dialog(window, cx);
                                 })),
                         ),
-                ),
+                ))
+                .child(setting_row(
+                    s.settings_config_folder_title,
+                    config_dir_display.clone(),
+                    Button::new("settings-open-config-folder")
+                        .secondary()
+                        .small()
+                        .label(s.settings_open_config_folder)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.open_config_folder(cx);
+                        })),
+                ))
+                .child(setting_row(
+                    s.settings_reset_prefs_title,
+                    s.settings_reset_prefs_desc,
+                    if confirm_reset {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("settings-reset-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label(s.settings_cancel_btn)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.settings_confirm_reset = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-reset-confirm")
+                                    .danger()
+                                    .small()
+                                    .label(s.settings_confirm_reset_btn)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.reset_preferences_to_defaults(window, cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        Button::new("settings-reset-defaults")
+                            .secondary()
+                            .small()
+                            .label(s.settings_reset_defaults_btn)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.settings_confirm_reset = true;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    },
+                )),
         )
+        // 5. Live Tray Icon Editor Card
         .child(
-            // 3. Live Tray Icon Editor Card
             div()
                 .w_full()
                 .p(px(16.0))
@@ -336,7 +500,7 @@ pub fn render_settings_view(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(2.5))
                                 .child(
                                     div()
                                         .text_size(px(14.5))
@@ -408,7 +572,7 @@ pub fn render_settings_view(
                                                 .child(s.settings_badge_shape),
                                         )
                                         .child(div().flex().items_center().gap(px(8.0)).children(
-                                            SHAPE_OPTIONS.into_iter().map(|(shape, key_label)| {
+                                            SHAPE_OPTIONS.into_iter().map(|(shape, id_key)| {
                                                 let active = spec.shape == shape;
                                                 let label = match shape {
                                                     IconShape::Circle => s.shape_circle,
@@ -416,7 +580,7 @@ pub fn render_settings_view(
                                                     IconShape::None => s.shape_clear,
                                                 };
                                                 let btn = Button::new(SharedString::from(format!(
-                                                    "icon-shape-{key_label}"
+                                                    "icon-shape-{id_key}"
                                                 )))
                                                 .small()
                                                 .label(label)
@@ -447,7 +611,7 @@ pub fn render_settings_view(
                                                 .child(s.settings_fg_glyph),
                                         )
                                         .child(div().flex().items_center().gap(px(8.0)).children(
-                                            GLYPH_OPTIONS.into_iter().map(|(glyph, key_label)| {
+                                            GLYPH_OPTIONS.into_iter().map(|(glyph, id_key)| {
                                                 let active = spec.glyph == glyph;
                                                 let label = match glyph {
                                                     IconGlyph::Headphone => s.glyph_iem,
@@ -456,7 +620,7 @@ pub fn render_settings_view(
                                                     IconGlyph::Text => s.glyph_text,
                                                 };
                                                 let btn = Button::new(SharedString::from(format!(
-                                                    "icon-glyph-{key_label}"
+                                                    "icon-glyph-{id_key}"
                                                 )))
                                                 .small()
                                                 .label(label)
@@ -544,9 +708,7 @@ pub fn render_settings_view(
                                                             } else {
                                                                 rgba(0x00000044)
                                                             })
-                                                            .when(selected, |el| {
-                                                                el.p(px(2.0))
-                                                            })
+                                                            .when(selected, |el| el.p(px(2.0)))
                                                             .on_click(cx.listener(
                                                                 move |this, _ev, _window, cx| {
                                                                     this.set_icon_color(
@@ -561,6 +723,24 @@ pub fn render_settings_view(
                                 ),
                         ),
                 ),
+        )
+        // 6. Device & About Card
+        .child(
+            section_card(s.settings_about_title, s.settings_about_desc).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(about_meta_row(
+                        s.about_app_version,
+                        format!("MOONDROP Hub Desktop v{}", env!("CARGO_PKG_VERSION")),
+                    ))
+                    .child(about_meta_row(s.about_engine, "Rust + GPUI Kit 1.0"))
+                    .child(about_meta_row(s.about_device_firmware, device_fw_value))
+                    .child(about_meta_row(s.about_usb_id, usb_id_value))
+                    .child(about_meta_row(s.about_config_path, config_dir_display)),
+            ),
         )
 }
 
