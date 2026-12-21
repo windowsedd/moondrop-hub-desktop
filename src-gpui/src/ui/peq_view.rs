@@ -7,7 +7,7 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, AnimationExt as _,
-    Bounds, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    Bounds, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     ParentElement as _, PathBuilder, Pixels, Point, ScrollEvent, SharedString, SpringAnimation,
     StatefulInteractiveElement as _, Styled, Window,
 };
@@ -1167,6 +1167,17 @@ fn render_response_curve_card(
                                         this.begin_peq_chart_drag(event, window, cx);
                                     }),
                                 )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_peq_chart_context_menu(
+                                            event.position,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .on_mouse_move(cx.listener(|this, event, _w, cx| {
                                     this.update_peq_chart_drag(event, cx);
                                 }))
@@ -1422,6 +1433,13 @@ fn render_vertical_eq_console(
                         this.peq_selected_band = Some(idx);
                         cx.notify();
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_peq_band_context_menu(idx, ev.position, window, cx);
+                        }),
+                    )
                     .flex()
                     .flex_col()
                     .items_center()

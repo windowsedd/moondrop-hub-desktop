@@ -1,4 +1,5 @@
 pub mod community_view;
+pub mod context_menu;
 pub mod game_icons;
 pub mod game_mode_view;
 pub mod hub_webview;
@@ -699,6 +700,9 @@ pub struct MoondropAppView {
     pub(crate) game_rules_smooth_scroll: motion::SmoothScrollState,
     pub(crate) running_exes_scroll_handle: ScrollHandle,
     pub(crate) running_exes_smooth_scroll: motion::SmoothScrollState,
+    pub(crate) context_menu:
+        Option<context_menu::ContextMenuState<context_menu::ContextMenuAction>>,
+    pub(crate) context_menu_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -893,6 +897,8 @@ impl MoondropAppView {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.refresh_game_status(cx);
+            } else {
+                this.close_context_menu(cx);
             }
         });
 
@@ -1016,6 +1022,8 @@ impl MoondropAppView {
             game_rules_smooth_scroll: motion::SmoothScrollState::default(),
             running_exes_scroll_handle: ScrollHandle::default(),
             running_exes_smooth_scroll: motion::SmoothScrollState::default(),
+            context_menu: None,
+            context_menu_gen: 0,
             _subscriptions: vec![
                 gain_sub,
                 presets_search_sub,
@@ -1118,6 +1126,723 @@ impl MoondropAppView {
 
     pub(crate) fn set_error_message(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.push_toast(msg.into(), true, cx);
+    }
+
+    // --- Unified 1Terminal Floating Context Menu Engine ---
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        position: gpui_kit::Point<Pixels>,
+        entries: Vec<context_menu::ContextMenuEntry<context_menu::ContextMenuAction>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() {
+            self.close_context_menu(cx);
+            return;
+        }
+        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
+        self.context_menu = Some(context_menu::ContextMenuState::new(
+            (position.x.as_f32(), position.y.as_f32()),
+            entries,
+            self.context_menu_gen,
+        ));
+        if !self.focus_handle.is_focused(window) && !self.is_any_text_input_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn context_menu_set_hover(&mut self, idx: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(menu) = self.context_menu.as_mut() {
+            if menu.set_hover_index(idx) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn context_menu_move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(menu) = self.context_menu.as_mut() {
+            if menu.move_selection(delta) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn context_menu_activate_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.selected_action().cloned());
+        if let Some(action) = action {
+            self.invoke_context_menu_action(action, window, cx);
+        } else {
+            self.close_context_menu(cx);
+        }
+    }
+
+    pub(crate) fn invoke_context_menu_action(
+        &mut self,
+        action: context_menu::ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        cx.notify();
+        match action {
+            context_menu::ContextMenuAction::ApplyHardwarePreset { preset_index } => {
+                self.apply_preset(preset_index, window, cx);
+            }
+            context_menu::ContextMenuAction::ApplySavedPreset { id, title } => {
+                self.apply_saved_preset(id, title, window, cx);
+            }
+            context_menu::ContextMenuAction::ToggleFavorite { key, label } => {
+                self.toggle_favorite(key, label, cx);
+            }
+            context_menu::ContextMenuAction::UnpinFavorite { key, label } => {
+                if self.is_favorite(&key) {
+                    self.toggle_favorite(key, label, cx);
+                }
+            }
+            context_menu::ContextMenuAction::OpenHardwareInPeq => {
+                self.open_hardware_in_custom_eq(window, cx);
+            }
+            context_menu::ContextMenuAction::OpenSavedInPeq { id } => {
+                self.load_saved_preset_to_peq(&id, window, cx);
+            }
+            context_menu::ContextMenuAction::CopySavedApo { id } => {
+                self.copy_saved_preset_apo_to_clipboard(&id, cx);
+            }
+            context_menu::ContextMenuAction::DeleteSavedPreset { id } => {
+                self.remove_saved_preset(&id, cx);
+            }
+            context_menu::ContextMenuAction::CommunityApply { uuid, title, file } => {
+                self.apply_community_preset(uuid, title, file, true, window, cx);
+            }
+            context_menu::ContextMenuAction::CommunitySave { item, source_label } => {
+                self.save_community_preset(item, source_label, window, cx);
+            }
+            context_menu::ContextMenuAction::CommunityLoadPeq { uuid, title, file } => {
+                self.apply_community_preset(uuid, title, file, false, window, cx);
+            }
+            context_menu::ContextMenuAction::CommunityCopyApo { uuid, title, file } => {
+                self.copy_community_preset_apo_to_clipboard(uuid, title, file, window, cx);
+            }
+            context_menu::ContextMenuAction::GameRuleTestApply {
+                preset_index,
+                saved_preset_id,
+            } => {
+                self.test_apply_game_rule(preset_index, saved_preset_id, window, cx);
+            }
+            context_menu::ContextMenuAction::GameRuleToggleEnabled {
+                exe_name,
+                display_name,
+                preset_index,
+                saved_preset_id,
+                next_enabled,
+            } => {
+                self.toggle_game_rule(
+                    &exe_name,
+                    &display_name,
+                    preset_index,
+                    saved_preset_id,
+                    next_enabled,
+                    cx,
+                );
+            }
+            context_menu::ContextMenuAction::GameRuleCopyExe { exe_name } => {
+                self.copy_exe_name_to_clipboard(&exe_name, cx);
+            }
+            context_menu::ContextMenuAction::GameRuleDelete { exe_name } => {
+                self.delete_game_rule(&exe_name, cx);
+            }
+            context_menu::ContextMenuAction::PeqResetBand { band_idx } => {
+                self.reset_peq_band_to_zero(band_idx, window, cx);
+            }
+            context_menu::ContextMenuAction::PeqToggleAb => {
+                self.toggle_peq_ab_compare(window, cx);
+            }
+            context_menu::ContextMenuAction::PeqUndo => {
+                self.undo_peq(window, cx);
+            }
+            context_menu::ContextMenuAction::PeqRedo => {
+                self.redo_peq(window, cx);
+            }
+            context_menu::ContextMenuAction::PeqResetAll => {
+                self.reset_peq_flat(window, cx);
+            }
+            context_menu::ContextMenuAction::PeqCopyApo => {
+                self.export_peq_apo_to_clipboard(cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_hardware_preset_context_menu(
+        &mut self,
+        preset_index: u8,
+        title: String,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        let s = self.strings();
+        let connected = self.device_status.connected;
+        let busy = self.busy;
+        let fav_key = hardware_favorite_key(preset_index);
+        let is_fav = self.is_favorite(&fav_key);
+
+        let entries = vec![
+            E::Item(
+                Item::new(
+                    "ctx-hw-apply",
+                    s.ctx_apply_rays,
+                    I::Play,
+                    A::ApplyHardwarePreset { preset_index },
+                )
+                .disabled(!connected || busy),
+            ),
+            E::Item(Item::new(
+                "ctx-hw-pin",
+                if is_fav {
+                    s.ctx_unpin_quick_access
+                } else {
+                    s.ctx_pin_quick_access
+                },
+                if is_fav { I::Unpin } else { I::Pin },
+                A::ToggleFavorite {
+                    key: fav_key,
+                    label: title,
+                },
+            )),
+            E::Item(Item::new(
+                "ctx-hw-peq",
+                s.ctx_open_custom_eq,
+                I::Sliders,
+                A::OpenHardwareInPeq,
+            )),
+        ];
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    pub(crate) fn open_saved_preset_context_menu(
+        &mut self,
+        id: String,
+        title: String,
+        allow_delete: bool,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        let s = self.strings();
+        let connected = self.device_status.connected;
+        let busy = self.busy;
+        let is_fav = self.is_favorite(&id);
+
+        let mut entries = vec![
+            E::Item(
+                Item::new(
+                    "ctx-preset-apply",
+                    s.ctx_apply_rays,
+                    I::Play,
+                    A::ApplySavedPreset {
+                        id: id.clone(),
+                        title: title.clone(),
+                    },
+                )
+                .disabled(!connected || busy),
+            ),
+            E::Item(Item::new(
+                "ctx-preset-pin",
+                if is_fav {
+                    s.ctx_unpin_quick_access
+                } else {
+                    s.ctx_pin_quick_access
+                },
+                if is_fav { I::Unpin } else { I::Pin },
+                A::ToggleFavorite {
+                    key: id.clone(),
+                    label: title,
+                },
+            )),
+            E::Item(Item::new(
+                "ctx-preset-peq",
+                s.ctx_open_custom_eq,
+                I::Sliders,
+                A::OpenSavedInPeq { id: id.clone() },
+            )),
+            E::Item(Item::new(
+                "ctx-preset-copy-apo",
+                s.ctx_copy_apo,
+                I::Copy,
+                A::CopySavedApo { id: id.clone() },
+            )),
+        ];
+        if allow_delete {
+            entries.push(E::Divider);
+            entries.push(E::Item(
+                Item::new(
+                    "ctx-preset-delete",
+                    s.ctx_delete_preset,
+                    I::Trash,
+                    A::DeleteSavedPreset { id },
+                )
+                .danger(),
+            ));
+        }
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_quick_access_context_menu(
+        &mut self,
+        fav_key: String,
+        label: String,
+        hw_index: Option<u8>,
+        saved_title: Option<String>,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        let s = self.strings();
+        let connected = self.device_status.connected;
+        let busy = self.busy;
+
+        let (apply_action, peq_action) = if let Some(preset_index) = hw_index {
+            (
+                A::ApplyHardwarePreset { preset_index },
+                A::OpenHardwareInPeq,
+            )
+        } else {
+            (
+                A::ApplySavedPreset {
+                    id: fav_key.clone(),
+                    title: saved_title.unwrap_or_else(|| label.clone()),
+                },
+                A::OpenSavedInPeq {
+                    id: fav_key.clone(),
+                },
+            )
+        };
+
+        let entries = vec![
+            E::Item(
+                Item::new("ctx-qa-apply", s.ctx_apply, I::Play, apply_action)
+                    .disabled(!connected || busy),
+            ),
+            E::Item(Item::new(
+                "ctx-qa-peq",
+                s.ctx_open_custom_eq,
+                I::Sliders,
+                peq_action,
+            )),
+            E::Item(Item::new(
+                "ctx-qa-unpin",
+                s.ctx_unpin_quick_access,
+                I::Unpin,
+                A::UnpinFavorite {
+                    key: fav_key,
+                    label,
+                },
+            )),
+        ];
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    pub(crate) fn open_community_preset_context_menu(
+        &mut self,
+        item: CommunityPresetItem,
+        source_label: &'static str,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        let s = self.strings();
+        let connected = self.device_status.connected;
+        let busy = self.busy;
+        let applying = self.community_applying_uuid.is_some();
+        let saving = self.community_saving_uuid.is_some();
+        let is_saved = self.saved_presets.iter().any(|p| p.id == item.uuid);
+
+        let entries = vec![
+            E::Item(
+                Item::new(
+                    "ctx-comm-apply",
+                    s.ctx_apply_device,
+                    I::Play,
+                    A::CommunityApply {
+                        uuid: item.uuid.clone(),
+                        title: item.title.clone(),
+                        file: item.file.clone(),
+                    },
+                )
+                .disabled(!connected || busy || applying),
+            ),
+            E::Item(
+                Item::new(
+                    "ctx-comm-save",
+                    if is_saved {
+                        s.ctx_already_saved
+                    } else {
+                        s.ctx_save_to_presets
+                    },
+                    if is_saved { I::Check } else { I::Save },
+                    A::CommunitySave {
+                        item: item.clone(),
+                        source_label,
+                    },
+                )
+                .disabled(is_saved || saving),
+            ),
+            E::Item(
+                Item::new(
+                    "ctx-comm-load-peq",
+                    s.ctx_load_custom_eq,
+                    I::Sliders,
+                    A::CommunityLoadPeq {
+                        uuid: item.uuid.clone(),
+                        title: item.title.clone(),
+                        file: item.file.clone(),
+                    },
+                )
+                .disabled(applying),
+            ),
+            E::Item(Item::new(
+                "ctx-comm-copy-apo",
+                s.ctx_copy_apo_short,
+                I::Copy,
+                A::CommunityCopyApo {
+                    uuid: item.uuid,
+                    title: item.title,
+                    file: item.file,
+                },
+            )),
+        ];
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    pub(crate) fn open_game_rule_context_menu(
+        &mut self,
+        rule: crate::game_detector::GameRule,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        let s = self.strings();
+        let connected = self.device_status.connected;
+        let busy = self.busy;
+        let next_enabled = !rule.enabled;
+
+        let entries = vec![
+            E::Item(
+                Item::new(
+                    "ctx-rule-test",
+                    s.ctx_test_apply_rule,
+                    I::Play,
+                    A::GameRuleTestApply {
+                        preset_index: rule.preset_index,
+                        saved_preset_id: rule.saved_preset_id.clone(),
+                    },
+                )
+                .disabled(!connected || busy),
+            ),
+            E::Item(Item::new(
+                "ctx-rule-toggle",
+                if rule.enabled {
+                    s.ctx_disable_rule
+                } else {
+                    s.ctx_enable_rule
+                },
+                I::Power,
+                A::GameRuleToggleEnabled {
+                    exe_name: rule.exe_name.clone(),
+                    display_name: rule.display_name,
+                    preset_index: rule.preset_index,
+                    saved_preset_id: rule.saved_preset_id,
+                    next_enabled,
+                },
+            )),
+            E::Item(Item::new(
+                "ctx-rule-copy-exe",
+                s.ctx_copy_exe,
+                I::Copy,
+                A::GameRuleCopyExe {
+                    exe_name: rule.exe_name.clone(),
+                },
+            )),
+            E::Divider,
+            E::Item(
+                Item::new(
+                    "ctx-rule-delete",
+                    s.ctx_delete_rule,
+                    I::Trash,
+                    A::GameRuleDelete {
+                        exe_name: rule.exe_name,
+                    },
+                )
+                .danger(),
+            ),
+        ];
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    pub(crate) fn open_peq_band_context_menu(
+        &mut self,
+        band_idx: usize,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        if band_idx >= self.peq_bands.len() {
+            return;
+        }
+        self.peq_selected_band = Some(band_idx);
+        let s = self.strings();
+        let busy = self.busy;
+        let comparing_flat = self.peq_ab.is_comparing_flat();
+        let gain_unused = matches!(
+            self.peq_bands[band_idx].filter_type,
+            FilterType::Disabled | FilterType::LowPass | FilterType::HighPass
+        );
+
+        let entries = vec![
+            E::Item(
+                Item::new(
+                    "ctx-peq-reset-band",
+                    s.ctx_reset_band_zero,
+                    I::Reset,
+                    A::PeqResetBand { band_idx },
+                )
+                .badge(format!("B{}", band_idx + 1))
+                .disabled(busy || comparing_flat || gain_unused),
+            ),
+            E::Item(
+                Item::new("ctx-peq-ab", s.ctx_toggle_ab, I::Compare, A::PeqToggleAb)
+                    .shortcut("B")
+                    .disabled(busy),
+            ),
+            E::Item(
+                Item::new(
+                    "ctx-peq-reset-all",
+                    s.ctx_reset_all_bands,
+                    I::Reset,
+                    A::PeqResetAll,
+                )
+                .disabled(busy || comparing_flat),
+            ),
+            E::Item(Item::new(
+                "ctx-peq-copy-apo",
+                s.ctx_copy_apo_short,
+                I::Copy,
+                A::PeqCopyApo,
+            )),
+        ];
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    pub(crate) fn open_peq_chart_context_menu(
+        &mut self,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use context_menu::{
+            ContextMenuAction as A, ContextMenuEntry as E, ContextMenuIcon as I,
+            ContextMenuItem as Item,
+        };
+        let s = self.strings();
+        let busy = self.busy;
+        let comparing_flat = self.peq_ab.is_comparing_flat();
+        let has_undo = self.peq_history.has_undo();
+        let has_redo = self.peq_history.has_redo();
+
+        let entries = vec![
+            E::Item(
+                Item::new("ctx-chart-ab", s.ctx_toggle_ab, I::Compare, A::PeqToggleAb)
+                    .shortcut("B")
+                    .disabled(busy),
+            ),
+            E::Item(
+                Item::new("ctx-chart-undo", s.ctx_undo, I::Undo, A::PeqUndo)
+                    .shortcut("Ctrl+Z")
+                    .disabled(!has_undo || busy),
+            ),
+            E::Item(
+                Item::new("ctx-chart-redo", s.ctx_redo, I::Redo, A::PeqRedo)
+                    .shortcut("Ctrl+Y")
+                    .disabled(!has_redo || busy),
+            ),
+            E::Divider,
+            E::Item(
+                Item::new(
+                    "ctx-chart-reset-all",
+                    s.ctx_reset_all_bands,
+                    I::Reset,
+                    A::PeqResetAll,
+                )
+                .disabled(busy || comparing_flat),
+            ),
+            E::Item(Item::new(
+                "ctx-chart-copy-apo",
+                s.ctx_copy_apo_short,
+                I::Copy,
+                A::PeqCopyApo,
+            )),
+        ];
+        self.open_context_menu(position, entries, window, cx);
+    }
+
+    pub(crate) fn open_hardware_in_custom_eq(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_to_tab(NavTab::Peq, window, cx);
+        if self.device_status.connected && !self.busy {
+            self.read_peq_from_device(window, cx);
+        }
+    }
+
+    pub(crate) fn copy_saved_preset_apo_to_clipboard(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(preset) = self
+            .saved_presets
+            .iter()
+            .chain(self.official_presets.iter())
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let pre_gain = self
+            .backend
+            .compute_auto_pre_gain_if_enabled(&preset.bands)
+            .unwrap_or(0.0);
+        let text = format_apo_text(&preset.bands, pre_gain);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let label = compact_preset_title(&preset.title);
+        let prefix = self.strings().toast_copied_apo;
+        self.set_status_message(format!("{prefix} · {label}"), cx);
+    }
+
+    pub(crate) fn copy_community_preset_apo_to_clipboard(
+        &mut self,
+        uuid: String,
+        title: String,
+        file_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .saved_presets
+            .iter()
+            .chain(self.official_presets.iter())
+            .any(|p| p.id == uuid)
+        {
+            self.copy_saved_preset_apo_to_clipboard(&uuid, cx);
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bands = download_community_preset_bands(&file_path)?;
+                    let pre_gain = backend
+                        .compute_auto_pre_gain_if_enabled(&bands)
+                        .unwrap_or(0.0);
+                    Ok::<String, String>(format_apo_text(&bands, pre_gain))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, _window, cx| match result {
+                Ok(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    let label = compact_preset_title(&title);
+                    let prefix = view.strings().toast_copied_apo;
+                    view.set_status_message(format!("{prefix} · {label}"), cx);
+                }
+                Err(err) => {
+                    view.set_error_message(format!("APO export failed: {err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_exe_name_to_clipboard(&mut self, exe_name: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(exe_name.to_string()));
+        let prefix = self.strings().toast_copied_exe;
+        self.set_status_message(format!("{prefix}: {exe_name}"), cx);
+    }
+
+    pub(crate) fn test_apply_game_rule(
+        &mut self,
+        preset_index: u8,
+        saved_preset_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = saved_preset_id {
+            if let Some(title) = self.saved_preset_title(&id).map(str::to_string) {
+                self.apply_saved_preset(id, title, window, cx);
+                return;
+            }
+        }
+        self.apply_preset(preset_index, window, cx);
+    }
+
+    pub(crate) fn reset_peq_band_to_zero(
+        &mut self,
+        band_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if band_idx >= self.peq_bands.len() || self.busy || self.peq_ab.is_comparing_flat() {
+            return;
+        }
+        self.ensure_custom_a_for_edit(window, cx);
+        let before = self.current_peq_snapshot();
+        self.snapshot_peq_curve_before_change();
+        self.peq_bands[band_idx].gain = 0.0;
+        self.peq_selected_band = Some(band_idx);
+        let after = self.current_peq_snapshot();
+        self.peq_history.push(before, &after);
+        self.peq_dirty = true;
+        let toast_label = self.strings().toast_band_reset;
+        self.set_status_message(format!("B{} · {toast_label}", band_idx + 1), cx);
     }
 
     pub(crate) fn current_peq_snapshot(&self) -> PeqSnapshot {
@@ -1403,6 +2128,7 @@ impl MoondropAppView {
     /// Opens native save dialog and writes a versioned JSON backup of Custom EQ, favourites,
     /// saved presets, and Auto Game Mode mappings.
     pub(crate) fn export_backup_via_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
         let peq_to_export = self
             .peq_ab
             .saved_custom_a()
@@ -1453,6 +2179,7 @@ impl MoondropAppView {
     /// Opens native open dialog, validates a JSON backup file, and imports it safely without
     /// ever corrupting existing user data on error.
     pub(crate) fn import_backup_via_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1701,6 +2428,7 @@ impl MoondropAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         if self.active_tab != tab {
             self.active_tab = tab;
             if let Some(idx) = tab.primary_index() {
@@ -1752,6 +2480,7 @@ impl MoondropAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         if cx.reduce_motion() || event.delta.precise() {
             return;
         }
@@ -1897,6 +2626,7 @@ impl MoondropAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         self.refresh_game_status(cx);
         if self.busy {
             self.pending_refresh = true;
@@ -2332,7 +3062,8 @@ impl MoondropAppView {
             .unwrap_or_else(|| self.current_peq_snapshot());
         let text = format_apo_text(&snap.bands, snap.pre_gain_db);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.set_status_message("Copied Equalizer APO PEQ text to clipboard", cx);
+        let msg = self.strings().toast_copied_apo;
+        self.set_status_message(msg, cx);
     }
 
     /// Reads Equalizer APO text (e.g. from squig.link / AutoEQ) from clipboard and loads it into PEQ.
@@ -3382,6 +4113,7 @@ impl MoondropAppView {
     }
 
     pub(crate) fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
         let next = !self.sidebar_collapsed;
         self.sidebar_collapsed = self.backend.set_sidebar_collapsed(next);
         self.sidebar_toggle_gen = self.sidebar_toggle_gen.wrapping_add(1);
@@ -3712,6 +4444,7 @@ impl MoondropAppView {
             Saved { id: String, title: String },
         }
         struct QuickAccessItem {
+            fav_key: String,
             label: String,
             is_active: bool,
             target: QuickAccessTarget,
@@ -3723,7 +4456,8 @@ impl MoondropAppView {
                 if let Some(meta) = PRESETS.iter().find(|p| p.index == hw_idx) {
                     let is_active = connected && active_eq_index == hw_idx;
                     quick_items.push(QuickAccessItem {
-                        label: meta.title.to_string(),
+                        fav_key: fav_key.clone(),
+                        label: s.hw_title(meta.index, meta.title).to_string(),
                         is_active,
                         target: QuickAccessTarget::Hardware(hw_idx),
                     });
@@ -3738,6 +4472,7 @@ impl MoondropAppView {
                     && active_eq_index == RAYS_PEQ_INDEX
                     && active_saved_id == Some(preset.id.as_str());
                 quick_items.push(QuickAccessItem {
+                    fav_key: fav_key.clone(),
                     label: compact_preset_title(&preset.title),
                     is_active,
                     target: QuickAccessTarget::Saved {
@@ -3996,6 +4731,14 @@ impl MoondropAppView {
                             .children(quick_items.into_iter().enumerate().map(|(idx, item)| {
                                 let is_active = item.is_active;
                                 let label = item.label;
+                                let fav_key_ctx = item.fav_key;
+                                let label_ctx = label.clone();
+                                let (hw_idx_ctx, saved_title_ctx) = match &item.target {
+                                    QuickAccessTarget::Hardware(hw_idx) => (Some(*hw_idx), None),
+                                    QuickAccessTarget::Saved { title, .. } => {
+                                        (None, Some(title.clone()))
+                                    }
+                                };
                                 let target = item.target;
                                 div()
                                     .id(SharedString::from(format!("sidebar-quick-item-{idx}")))
@@ -4008,6 +4751,23 @@ impl MoondropAppView {
                                     } else {
                                         rgba(0x00000000)
                                     })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, ev: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_quick_access_context_menu(
+                                                    fav_key_ctx.clone(),
+                                                    label_ctx.clone(),
+                                                    hw_idx_ctx,
+                                                    saved_title_ctx.clone(),
+                                                    ev.position,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
                                     .when(connected && !busy, |el| {
                                         el.cursor_pointer()
                                             .hover(|s| s.bg(rgb(palette::BG_TILE)))
@@ -4406,10 +5166,39 @@ impl Render for MoondropAppView {
                     .child(animated_content),
             );
 
+        let vp = window.viewport_size();
+        let viewport_size = (vp.width.as_f32(), vp.height.as_f32());
+
         div()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.context_menu.is_some() {
+                    match event.keystroke.key.to_ascii_lowercase().as_str() {
+                        "escape" => {
+                            cx.stop_propagation();
+                            this.close_context_menu(cx);
+                            return;
+                        }
+                        "down" | "arrowdown" => {
+                            cx.stop_propagation();
+                            this.context_menu_move_selection(1, cx);
+                            return;
+                        }
+                        "up" | "arrowup" => {
+                            cx.stop_propagation();
+                            this.context_menu_move_selection(-1, cx);
+                            return;
+                        }
+                        "enter" | "return" => {
+                            cx.stop_propagation();
+                            this.context_menu_activate_selected(window, cx);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let mods = &event.keystroke.modifiers;
                 let primary_mod = mods.control || mods.platform;
                 let input_focused = this.is_any_text_input_focused(window, cx);
@@ -4645,6 +5434,16 @@ impl Render for MoondropAppView {
                     )
                     .child(self.render_bottom_dock(cx)),
             )
+            .when_some(self.context_menu.as_ref(), |root, menu| {
+                root.child(context_menu::render_context_menu_overlay(
+                    menu,
+                    viewport_size,
+                    |this, _window, cx| this.close_context_menu(cx),
+                    |this, idx, cx| this.context_menu_set_hover(idx, cx),
+                    |this, action, window, cx| this.invoke_context_menu_action(action, window, cx),
+                    cx,
+                ))
+            })
     }
 }
 

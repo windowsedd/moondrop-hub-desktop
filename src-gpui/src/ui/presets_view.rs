@@ -3,8 +3,9 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, AnyElement, Context,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    SpringAnimation, StatefulInteractiveElement as _, Styled, Window,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, SharedString, SpringAnimation, StatefulInteractiveElement as _, Styled,
+    Window,
 };
 
 use crate::peq::RAYS_PEQ_INDEX;
@@ -662,6 +663,7 @@ fn render_hardware_modes_section(
             let hw_title = s.hw_title(preset.index, preset.title);
             let hw_sub = s.hw_subtitle(preset.index, preset.subtitle);
             let fav_title = hw_title.to_string();
+            let ctx_title = fav_title.clone();
             let just_applied = is_active
                 && view.preset_apply_confirm_gen > 0
                 && view.last_applied_preset_key.as_deref() == Some(fav_key.as_str());
@@ -678,6 +680,19 @@ fn render_hardware_modes_section(
                 .rounded(px(10.0))
                 .overflow_hidden()
                 .border_1()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_hardware_preset_context_menu(
+                            preset_idx,
+                            ctx_title.clone(),
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .when(!busy && connected, |el| {
                     el.cursor_pointer()
                         .hover(|s| {
@@ -1021,7 +1036,8 @@ fn render_favorites_section(
                 let is_active = connected && active_eq_index == meta.index;
                 let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
                 let key_clone = fav_key.clone();
-                let title_clone = meta.title.to_string();
+                let title_clone = s.hw_title(meta.index, meta.title).to_string();
+                let ctx_title = title_clone.clone();
 
                 let tile = div()
                     .id(SharedString::from(format!("fav-card-{fav_key}")))
@@ -1031,6 +1047,19 @@ fn render_favorites_section(
                     .py(px(9.0))
                     .rounded(px(10.0))
                     .border_1()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_hardware_preset_context_menu(
+                                hw_idx,
+                                ctx_title.clone(),
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .when(connected && !busy, |el| {
                         el.cursor_pointer()
                             .hover(|s| {
@@ -1124,6 +1153,9 @@ fn render_favorites_section(
                 let game_icon = game_icon_for_preset(&preset.id, &preset.title);
                 let id_apply = preset.id.clone();
                 let title_apply = preset.title.clone();
+                let id_ctx = preset.id.clone();
+                let title_ctx = preset.title.clone();
+                let is_user_saved = view.saved_presets.iter().any(|p| p.id == preset.id);
                 let key_clone = fav_key.clone();
                 let title_star = preset.title.clone();
 
@@ -1135,6 +1167,20 @@ fn render_favorites_section(
                     .py(px(9.0))
                     .rounded(px(10.0))
                     .border_1()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_saved_preset_context_menu(
+                                id_ctx.clone(),
+                                title_ctx.clone(),
+                                is_user_saved,
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .when(connected && !busy, |el| {
                         el.cursor_pointer()
                             .hover(|s| {
@@ -1308,6 +1354,8 @@ fn render_official_game_presets_section(
             let icon_border = if is_active { 0x22d3ee99 } else { 0xffffff1a };
             let id_apply = preset.id.clone();
             let title_apply = preset.title.clone();
+            let id_ctx = preset.id.clone();
+            let title_ctx = preset.title.clone();
             let id_edit = preset.id.clone();
             let is_fav = favorites.iter().any(|k| k == &preset.id);
             let fav_key = preset.id.clone();
@@ -1332,6 +1380,20 @@ fn render_official_game_presets_section(
                 .rounded(px(10.0))
                 .overflow_hidden()
                 .border_1()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_saved_preset_context_menu(
+                            id_ctx.clone(),
+                            title_ctx.clone(),
+                            false,
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .when(connected && !busy, |el| {
                     el.cursor_pointer()
                         .hover(|s| {
@@ -1553,6 +1615,8 @@ fn render_saved_presets_section(
             let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
             let id_apply = preset.id.clone();
             let title_apply = preset.title.clone();
+            let id_ctx = preset.id.clone();
+            let title_ctx = preset.title.clone();
             let id_edit = preset.id.clone();
             let id_remove = preset.id.clone();
             let is_fav = favorites.iter().any(|k| k == &preset.id);
@@ -1578,6 +1642,20 @@ fn render_saved_presets_section(
                 .rounded(px(10.0))
                 .overflow_hidden()
                 .border_1()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_saved_preset_context_menu(
+                            id_ctx.clone(),
+                            title_ctx.clone(),
+                            true,
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .when(connected && !busy, |el| {
                     el.cursor_pointer()
                         .hover(|s| {

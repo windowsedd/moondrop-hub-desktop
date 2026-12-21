@@ -6,8 +6,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle, SharedString,
-    SpringAnimation, StatefulInteractiveElement as _, Styled, Window,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _,
+    ScrollHandle, SharedString, SpringAnimation, StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::game_detector::{normalize_exe_name, GameRule, KNOWN_GAME_CATALOG};
@@ -967,6 +967,7 @@ fn render_game_rule_row(
     let saved_for_edit = rule.saved_preset_id.clone();
 
     let exe_for_delete = rule.exe_name.clone();
+    let rule_for_ctx = rule.clone();
     let enabled_target = if rule.enabled { 1.0_f32 } else { 0.0_f32 };
 
     let row = div()
@@ -976,6 +977,13 @@ fn render_game_rule_row(
         .py(px(9.0))
         .rounded(px(8.0))
         .border_1()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_game_rule_context_menu(rule_for_ctx.clone(), ev.position, window, cx);
+            }),
+        )
         .flex()
         .items_center()
         .justify_between()

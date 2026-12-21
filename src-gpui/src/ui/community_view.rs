@@ -3,8 +3,8 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled, Window,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::community::{CommunityPresetItem, CommunitySort, CommunitySource};
@@ -398,6 +398,7 @@ fn render_preset_cards(
             let uuid_apply = item.uuid.clone();
             let item_save = item.clone();
             let item_fav = item.clone();
+            let item_ctx = item.clone();
             let uuid_remove = item.uuid.clone();
             let source_label = source.label();
             let desc = if item.desc.is_empty() {
@@ -416,6 +417,19 @@ fn render_preset_cards(
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
                 .border_color(rgb(palette::BORDER))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_community_preset_context_menu(
+                            item_ctx.clone(),
+                            source_label,
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .hover(|st| {
                     st.bg(rgb(palette::BG_HOVER))
                         .border_color(rgba(palette::ACCENT_BORDER))
