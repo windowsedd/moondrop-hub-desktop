@@ -53,7 +53,7 @@ use crate::saved_presets::{
     compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key, DefaultTab,
     SavedPreset,
 };
-use crate::state::{preset_short_name, AppBackend, PRESETS};
+use crate::state::{AppBackend, PRESETS};
 
 use self::community_view::COMMUNITY_PAGE_SIZE;
 
@@ -81,7 +81,8 @@ pub(crate) mod palette {
     pub const BORDER_SUBTLE: u32 = 0x1c1e24;
     pub const TEXT_PRIMARY: u32 = 0xf4f4f5;
     pub const TEXT_SECONDARY: u32 = 0xa1a1aa;
-    pub const TEXT_MUTED: u32 = 0x71717a;
+    /// Supporting text. Kept at 4.5:1 or better on every surface (see `text_colors_meet_aa_contrast`).
+    pub const TEXT_MUTED: u32 = 0x8e8e98;
     pub const ACCENT: u32 = 0x22d3ee;
     pub const ACCENT_HOVER: u32 = 0x3ce0f7;
     pub const ACCENT_ACTIVE: u32 = 0x06b6d4;
@@ -362,9 +363,111 @@ fn default_backup_directory() -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScrollTarget {
     Main,
+    PageList,
     QuickAccess,
     GameRules,
     RunningExes,
+}
+
+/// Section tabs on the Presets page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PresetsSection {
+    /// Pinned favourites and the built-in hardware modes.
+    #[default]
+    Main,
+    Official,
+    Saved,
+}
+
+impl PresetsSection {
+    pub const ALL: [Self; 3] = [Self::Main, Self::Official, Self::Saved];
+}
+
+/// Section tabs on the Settings page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    #[default]
+    General,
+    Startup,
+    Audio,
+    Backup,
+    TrayIcon,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Startup,
+        Self::Audio,
+        Self::Backup,
+        Self::TrayIcon,
+        Self::About,
+    ];
+}
+
+/// Minimum height of a list box before the page itself falls back to scrolling.
+pub(crate) const LIST_BOX_MIN_HEIGHT_PX: f32 = 150.0;
+
+/// Main-window list box: see [`list_box`].
+pub(crate) fn render_list_box(
+    id: &'static str,
+    target: ScrollTarget,
+    handle: &ScrollHandle,
+    base_rgb: u32,
+    edge_rgb: u32,
+    content: impl IntoElement,
+    cx: &mut Context<MoondropAppView>,
+) -> gpui_kit::Div {
+    let on_wheel = cx.listener(move |this, event, window, cx| {
+        this.handle_scroll_wheel_for(target, event, window, cx);
+    });
+    list_box(id, handle, 14.0, base_rgb, edge_rgb, content, on_wheel)
+        .min_h(px(LIST_BOX_MIN_HEIGHT_PX))
+}
+
+/// A box that takes the height left in its column and scrolls its own content.
+///
+/// The scroll area is absolutely positioned on purpose: long content then never contributes to
+/// the page's natural height, so the page always fits and only this box scrolls. `gutter_px` is
+/// how far the box extends into its parent's padding to keep the scrollbar beside the content.
+pub(crate) fn list_box(
+    id: &'static str,
+    handle: &ScrollHandle,
+    gutter_px: f32,
+    base_rgb: u32,
+    edge_rgb: u32,
+    content: impl IntoElement,
+    on_wheel: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Div {
+    let offset_y: f32 = handle.offset().y.into();
+    let max_y: f32 = handle.max_offset().y.into();
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .mr(px(-gutter_px))
+        .overflow_hidden()
+        .child(
+            div()
+                .id(id)
+                .absolute()
+                .inset_0()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .lock_scroll_axis()
+                .child(
+                    div()
+                        .w_full()
+                        .pr(px(gutter_px))
+                        .on_scroll(on_wheel)
+                        .child(content),
+                ),
+        )
+        .child(render_scroll_edge_feathers(
+            offset_y, max_y, base_rgb, edge_rgb, true,
+        ))
+        .vertical_scrollbar(handle)
 }
 
 /// Converts a `0xRRGGBB` hex literal and normalized `alpha ∈ [0.0, 1.0]` into `gpui_kit::Rgba`.
@@ -686,13 +789,18 @@ pub struct MoondropAppView {
     pub(crate) game_poll_interval_secs: u64,
     pub(crate) game_switch_toast_enabled: bool,
     pub(crate) settings_confirm_reset: bool,
+    /// `true` while the game rules card asks the user to confirm "Clear All".
+    pub(crate) game_confirm_clear: bool,
     pub(crate) icon_spec: IconSpec,
     pub(crate) icon_badge_input: Entity<InputState>,
     pub(crate) icon_preview: RgbaImage,
     pub(crate) main_scroll_handle: ScrollHandle,
     pub(crate) main_smooth_scroll: motion::SmoothScrollState,
-    pub(crate) back_to_top_visible: bool,
-    pub(crate) back_to_top_anim_gen: u64,
+    /// Scroll box shared by the one long list each page may show.
+    pub(crate) page_list_scroll_handle: ScrollHandle,
+    pub(crate) page_list_smooth_scroll: motion::SmoothScrollState,
+    pub(crate) presets_section: PresetsSection,
+    pub(crate) settings_section: SettingsSection,
     pub(crate) quick_access_scroll_handle: ScrollHandle,
     pub(crate) quick_access_smooth_scroll: motion::SmoothScrollState,
     pub(crate) game_rules_scroll_handle: ScrollHandle,
@@ -1003,13 +1111,16 @@ impl MoondropAppView {
             game_poll_interval_secs,
             game_switch_toast_enabled,
             settings_confirm_reset: false,
+            game_confirm_clear: false,
             icon_spec,
             icon_badge_input,
             icon_preview,
             main_scroll_handle: ScrollHandle::default(),
             main_smooth_scroll: motion::SmoothScrollState::default(),
-            back_to_top_visible: false,
-            back_to_top_anim_gen: 0,
+            page_list_scroll_handle: ScrollHandle::default(),
+            page_list_smooth_scroll: motion::SmoothScrollState::default(),
+            presets_section: PresetsSection::default(),
+            settings_section: SettingsSection::default(),
             quick_access_scroll_handle: ScrollHandle::default(),
             quick_access_smooth_scroll: motion::SmoothScrollState::default(),
             game_rules_scroll_handle: ScrollHandle::default(),
@@ -1197,6 +1308,9 @@ impl MoondropAppView {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     window.focus(&self.focus_handle, cx);
                     self.fetch_community_page(1, window, cx);
+                } else if self.active_tab == NavTab::GameMode && self.game_confirm_clear {
+                    self.game_confirm_clear = false;
+                    cx.notify();
                 } else if self.active_tab == NavTab::GameMode && self.game_picker_open {
                     self.game_picker_open = false;
                     cx.notify();
@@ -1319,7 +1433,7 @@ impl MoondropAppView {
         if let Some(custom_a) = self.peq_ab.exit_to_custom_a() {
             self.peq_bands = custom_a.bands;
             self.sync_pre_gain_slider(custom_a.pre_gain_db, window, cx);
-            self.set_status_message("Exited Flat (B) — editing Custom (A)", cx);
+            self.set_status_message(self.language.msg_exited_flat(), cx);
             return true;
         }
         false
@@ -1338,8 +1452,8 @@ impl MoondropAppView {
         self.sync_pre_gain_slider(next_snap.pre_gain_db, window, cx);
 
         let label = match next_slot {
-            PeqCompareSlot::FlatB => "Comparing: Flat (B) — Bypass EQ",
-            PeqCompareSlot::CustomA => "Active: Custom (A)",
+            PeqCompareSlot::FlatB => self.language.msg_comparing_flat(),
+            PeqCompareSlot::CustomA => self.language.msg_active_custom(),
         };
         self.set_status_message(label, cx);
 
@@ -1354,7 +1468,11 @@ impl MoondropAppView {
                     .await;
                 if let Err(err) = res {
                     let _ = this.update_in(cx, |view, _w, cx| {
-                        view.set_error_message(format!("A/B preview sync failed: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_ab_preview_failed(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     });
                 }
             })
@@ -1378,7 +1496,7 @@ impl MoondropAppView {
         self.peq_bands = prev.bands;
         self.sync_pre_gain_slider(prev.pre_gain_db, window, cx);
         self.peq_dirty = true;
-        self.set_status_message("Undid PEQ edit", cx);
+        self.set_status_message(self.language.msg_peq_undone(), cx);
     }
 
     pub(crate) fn redo_peq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1397,7 +1515,7 @@ impl MoondropAppView {
         self.peq_bands = next.bands;
         self.sync_pre_gain_slider(next.pre_gain_db, window, cx);
         self.peq_dirty = true;
-        self.set_status_message("Redid PEQ edit", cx);
+        self.set_status_message(self.language.msg_peq_redone(), cx);
     }
 
     /// Opens native save dialog and writes a versioned JSON backup of Custom EQ, favourites,
@@ -1417,7 +1535,7 @@ impl MoondropAppView {
         let json = match serialize_backup_json(&backup) {
             Ok(j) => j,
             Err(err) => {
-                self.set_error_message(err, cx);
+                self.set_error_message(self.language.msg_backup_export_failed(&err), cx);
                 return;
             }
         };
@@ -1427,7 +1545,7 @@ impl MoondropAppView {
             game_mappings_count: backup.game_mappings.len(),
             restored_peq: Some((peq_to_export.bands, peq_to_export.pre_gain_db)),
         };
-        let toast_msg = summary.format_toast("Exported");
+        let toast_msg = summary.format_toast(self.language, false);
         let dir = default_backup_directory();
         let rx = cx.prompt_for_new_path(&dir, Some("moondrop-hub-backup.json"));
 
@@ -1444,7 +1562,9 @@ impl MoondropAppView {
                 .await;
             let _ = this.update_in(cx, |view, _w, cx| match write_res {
                 Ok(()) => view.set_status_message(toast_msg, cx),
-                Err(err) => view.set_error_message(format!("Backup export failed: {err}"), cx),
+                Err(err) => {
+                    view.set_error_message(view.language.msg_backup_export_failed(&err), cx)
+                }
             });
         })
         .detach();
@@ -1457,7 +1577,7 @@ impl MoondropAppView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import MOONDROP Hub Backup (.json)".into()),
+            prompt: Some(self.language.backup_import_prompt().into()),
         });
         let backend = self.backend.clone();
 
@@ -1471,12 +1591,11 @@ impl MoondropAppView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let raw = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not read backup file: {e}"))?;
+                    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                     let parsed = parse_backup_json(&raw)?;
                     backend
                         .import_user_backup(&parsed)
-                        .map_err(|e| format!("Backup import failed: {e}"))
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -1494,10 +1613,10 @@ impl MoondropAppView {
                         view.peq_history.push(before, &after);
                         view.peq_dirty = true;
                     }
-                    view.set_status_message(summary.format_toast("Imported"), cx);
+                    view.set_status_message(summary.format_toast(view.language, true), cx);
                 }
                 Err(err) => {
-                    view.set_error_message(err, cx);
+                    view.set_error_message(view.language.msg_backup_import_failed(&err), cx);
                 }
             });
         })
@@ -1611,14 +1730,18 @@ impl MoondropAppView {
 
                 self.set_status_message(
                     if is_fav {
-                        format!("★ Added \"{label}\" to Favourites")
+                        self.language.msg_fav_added(&label)
                     } else {
-                        format!("Removed \"{label}\" from Favourites")
+                        self.language.msg_fav_removed(&label)
                     },
                     cx,
                 );
             }
-            Err(err) => self.set_error_message(format!("Favourite update failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_fav_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -1642,7 +1765,7 @@ impl MoondropAppView {
         }
         let title = item.title.clone();
         self.community_saving_uuid = Some(item.uuid.clone());
-        self.status_message = Some(format!("Saving & starring \"{title}\"..."));
+        self.status_message = Some(self.language.msg_saving_and_starring(&title));
         self.status_is_error = false;
         cx.notify();
 
@@ -1673,13 +1796,10 @@ impl MoondropAppView {
                     Ok((presets, favs)) => {
                         view.saved_presets = presets;
                         view.favorites = favs;
-                        view.set_status_message(
-                            format!("★ Saved & pinned \"{title}\" to Favourites"),
-                            cx,
-                        );
+                        view.set_status_message(view.language.msg_saved_and_pinned(&title), cx);
                     }
                     Err(err) => {
-                        view.set_error_message(format!("Favourite failed: {err}"), cx);
+                        view.set_error_message(view.language.msg_fav_failed(&err), cx);
                     }
                 }
             });
@@ -1707,10 +1827,11 @@ impl MoondropAppView {
                 self.last_primary_nav_index = idx;
             }
             self.settings_confirm_reset = false;
+            self.game_confirm_clear = false;
             self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
             self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
             self.main_smooth_scroll.reset();
-            self.back_to_top_visible = false;
+            self.reset_page_list_scroll();
             self.game_rules_smooth_scroll.reset();
             self.running_exes_smooth_scroll.reset();
             if tab == NavTab::Community && !self.community_loaded_once {
@@ -1721,12 +1842,44 @@ impl MoondropAppView {
         }
     }
 
+    /// Returns the page's list to the top, e.g. after switching section or loading another page.
+    pub(crate) fn reset_page_list_scroll(&mut self) {
+        self.page_list_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.page_list_smooth_scroll.reset();
+    }
+
+    pub(crate) fn set_presets_section(&mut self, section: PresetsSection, cx: &mut Context<Self>) {
+        if self.presets_section != section {
+            self.presets_section = section;
+            self.reset_page_list_scroll();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_settings_section(
+        &mut self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_section != section {
+            self.settings_section = section;
+            self.settings_confirm_reset = false;
+            cx.notify();
+        }
+    }
+
     fn scroll_pair_mut(
         &mut self,
         target: ScrollTarget,
     ) -> (&ScrollHandle, &mut motion::SmoothScrollState, f32) {
         match target {
             ScrollTarget::Main => (&self.main_scroll_handle, &mut self.main_smooth_scroll, 1.15),
+            ScrollTarget::PageList => (
+                &self.page_list_scroll_handle,
+                &mut self.page_list_smooth_scroll,
+                1.15,
+            ),
             ScrollTarget::QuickAccess => (
                 &self.quick_access_scroll_handle,
                 &mut self.quick_access_smooth_scroll,
@@ -1812,24 +1965,6 @@ impl MoondropAppView {
         });
     }
 
-    /// Smoothly glides the main content panel back to `y = 0` (or jumps immediately when
-    /// reduced motion is enabled).
-    pub(crate) fn scroll_main_to_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let offset = self.main_scroll_handle.offset();
-        let current_y: f32 = offset.y.into();
-        let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
-        if cx.reduce_motion() {
-            self.main_smooth_scroll.reset();
-            self.main_scroll_handle.set_offset(point(offset.x, px(0.0)));
-            self.back_to_top_visible = false;
-            cx.notify();
-            return;
-        }
-        if self.main_smooth_scroll.scroll_to(current_y, max_y, 0.0) {
-            self.schedule_scroll_frame(ScrollTarget::Main, window, cx);
-        }
-    }
-
     pub(crate) fn sync_global_gain_slider(
         &mut self,
         gain_db: f32,
@@ -1880,7 +2015,9 @@ impl MoondropAppView {
                     .as_deref()
                     .and_then(|id| self.saved_preset_title(id))
                     .map(compact_preset_title)
-                    .unwrap_or_else(|| preset_short_name(ev.preset_index).to_string());
+                    .unwrap_or_else(|| {
+                        self.language.preset_short_name(ev.preset_index).to_string()
+                    });
                 let msg = self.language.format_toast_game_switched(
                     ev.game_name.as_deref(),
                     &target_name,
@@ -1905,7 +2042,7 @@ impl MoondropAppView {
         self.pending_refresh = false;
         self.busy = true;
         if show_sync_toast {
-            self.status_message = Some("Scanning USB-HID devices...".to_string());
+            self.status_message = Some(self.language.msg_scanning_devices().to_string());
         }
         cx.notify();
 
@@ -1936,7 +2073,11 @@ impl MoondropAppView {
                         }
                     }
                     Err(err) => {
-                        view.set_error_message(format!("Status error: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_status_error(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     }
                 }
                 view.finish_busy(window, cx);
@@ -1959,10 +2100,10 @@ impl MoondropAppView {
         let prev_eq_index = self.device_status.active_eq_index;
         self.device_status.active_eq_index = preset_index;
         self.busy = true;
-        self.status_message = Some(format!(
-            "Applying {} preset...",
-            preset_short_name(preset_index)
-        ));
+        self.status_message = Some(
+            self.language
+                .msg_applying_preset(self.language.preset_short_name(preset_index)),
+        );
         self.status_is_error = false;
         cx.notify();
 
@@ -1985,13 +2126,18 @@ impl MoondropAppView {
                             view.preset_apply_confirm_gen.wrapping_add(1);
                         view.sync_stat_change_trackers(true);
                         view.set_status_message(
-                            format!("Preset saved: {}", preset_short_name(preset_index)),
+                            view.language
+                                .msg_preset_saved(view.language.preset_short_name(preset_index)),
                             cx,
                         );
                     }
                     Err(err) => {
                         view.device_status.active_eq_index = prev_eq_index;
-                        view.set_error_message(format!("Preset failed: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_preset_failed(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     }
                 }
                 view.finish_busy(window, cx);
@@ -2017,7 +2163,7 @@ impl MoondropAppView {
         }
         self.sync_global_gain_slider(clamped, window, cx);
         self.busy = true;
-        self.status_message = Some(format!("Saving gain {clamped:.1} dB..."));
+        self.status_message = Some(self.language.msg_saving_gain(clamped));
         self.status_is_error = false;
         self.status_exiting = false;
         cx.notify();
@@ -2036,12 +2182,16 @@ impl MoondropAppView {
                         let actual = status.global_gain_db;
                         view.device_status = status;
                         view.sync_global_gain_slider(actual, window, cx);
-                        view.set_status_message(format!("Global gain saved ({actual:.1} dB)"), cx);
+                        view.set_status_message(view.language.msg_gain_saved(actual), cx);
                     }
                     Err(err) => {
                         let fallback = view.device_status.global_gain_db;
                         view.sync_global_gain_slider(fallback, window, cx);
-                        view.set_error_message(format!("Gain write failed: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_gain_failed(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     }
                 }
                 view.finish_busy(window, cx);
@@ -2056,7 +2206,7 @@ impl MoondropAppView {
             return;
         }
         self.busy = true;
-        self.status_message = Some("Reading 8-band PEQ from device...".to_string());
+        self.status_message = Some(self.language.msg_reading_peq().to_string());
         cx.notify();
 
         let backend = self.backend.clone();
@@ -2085,10 +2235,14 @@ impl MoondropAppView {
                         view.peq_history.push(before, &after);
                         view.peq_dirty = false;
                         view.peq_loaded_from_device = true;
-                        view.set_status_message("Loaded 8-band PEQ from device", cx);
+                        view.set_status_message(view.language.msg_peq_loaded_from_device(), cx);
                     }
                     Err(err) => {
-                        view.set_error_message(format!("PEQ read failed: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_peq_read_failed(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     }
                 }
                 view.finish_busy(window, cx);
@@ -2103,14 +2257,14 @@ impl MoondropAppView {
             return;
         }
         if self.peq_ab.is_comparing_flat() {
-            self.set_status_message("Switch back to Custom (A) before writing to device", cx);
+            self.set_status_message(self.language.msg_switch_to_custom_before_write(), cx);
             return;
         }
         let bands = self.peq_bands;
         let pre_gain = clamp_pre_gain_db(self.peq_pre_gain_db);
 
         self.busy = true;
-        self.status_message = Some("Writing PEQ coefficients & saving to flash...".to_string());
+        self.status_message = Some(self.language.msg_writing_peq().to_string());
         self.status_is_error = false;
         cx.notify();
 
@@ -2136,10 +2290,14 @@ impl MoondropAppView {
                         view.sync_pre_gain_slider(applied_pre, window, cx);
                         view.peq_dirty = false;
                         view.peq_loaded_from_device = true;
-                        view.set_status_message("Custom PEQ & Pre-Gain saved to flash", cx);
+                        view.set_status_message(view.language.msg_peq_written(), cx);
                     }
                     Err(err) => {
-                        view.set_error_message(format!("PEQ write failed: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_peq_write_failed(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     }
                 }
                 view.finish_busy(window, cx);
@@ -2160,7 +2318,7 @@ impl MoondropAppView {
         let after = self.current_peq_snapshot();
         self.peq_history.push(before, &after);
         self.peq_dirty = true;
-        self.set_status_message("Reset PEQ curve to flat (click Write Config to flash)", cx);
+        self.set_status_message(self.language.msg_peq_reset_flat(), cx);
     }
 
     pub(crate) fn cycle_band_filter(
@@ -2276,7 +2434,7 @@ impl MoondropAppView {
         let after = self.current_peq_snapshot();
         self.peq_history.push(before, &after);
         self.peq_dirty = true;
-        self.set_status_message(format!("Auto Pre-Gain set to {auto_db:.1} dB"), cx);
+        self.set_status_message(self.language.msg_auto_pre_gain_set(auto_db), cx);
     }
 
     /// Runs the built-in 8-band AutoEQ solver to match MOONDROP Rays Stock FR to the active Target Curve.
@@ -2292,7 +2450,7 @@ impl MoondropAppView {
             .cloned();
 
         let Some(target) = target_curve else {
-            self.set_error_message("No target curve available for AutoEQ", cx);
+            self.set_error_message(self.language.msg_no_target_curve(), cx);
             return;
         };
 
@@ -2312,14 +2470,9 @@ impl MoondropAppView {
         let after = self.current_peq_snapshot();
         self.peq_history.push(before, &after);
         self.peq_dirty = true;
-        let msg = if let Some(db) = auto_pre {
-            format!(
-                "AutoEQ fitted to {} (Auto Pre-Gain {db:.1} dB)",
-                target.name
-            )
-        } else {
-            format!("AutoEQ fitted to {}", target.name)
-        };
+        let msg = self
+            .language
+            .with_auto_pre_gain(self.language.msg_auto_eq_fitted(&target.name), auto_pre);
         self.set_status_message(msg, cx);
     }
 
@@ -2332,7 +2485,7 @@ impl MoondropAppView {
             .unwrap_or_else(|| self.current_peq_snapshot());
         let text = format_apo_text(&snap.bands, snap.pre_gain_db);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.set_status_message("Copied Equalizer APO PEQ text to clipboard", cx);
+        self.set_status_message(self.language.msg_apo_copied(), cx);
     }
 
     /// Reads Equalizer APO text (e.g. from squig.link / AutoEQ) from clipboard and loads it into PEQ.
@@ -2345,7 +2498,7 @@ impl MoondropAppView {
             return;
         }
         let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.set_error_message("Clipboard is empty (copy Equalizer APO text first)", cx);
+            self.set_error_message(self.language.msg_clipboard_empty(), cx);
             return;
         };
         match parse_apo_text(&raw) {
@@ -2362,12 +2515,9 @@ impl MoondropAppView {
                 let after = self.current_peq_snapshot();
                 self.peq_history.push(before, &after);
                 self.peq_dirty = true;
-                self.set_status_message(
-                    format!("Imported Equalizer APO PEQ (Pre-Gain {next_pre:.1} dB)"),
-                    cx,
-                );
+                self.set_status_message(self.language.msg_apo_imported(next_pre), cx);
             }
-            Err(err) => self.set_error_message(err, cx),
+            Err(err) => self.set_error_message(self.language.msg_apo_import_failed(&err), cx),
         }
     }
 
@@ -2531,12 +2681,12 @@ impl MoondropAppView {
         cx: &mut Context<Self>,
     ) {
         if self.peq_ab.is_comparing_flat() {
-            self.set_status_message("Switch back to Custom (A) before saving preset", cx);
+            self.set_status_message(self.language.msg_switch_to_custom_before_save(), cx);
             return;
         }
         let raw_name = self.peq_preset_name_input.read(cx).value().to_string();
         let title = if raw_name.trim().is_empty() {
-            format!("Custom PEQ #{}", self.saved_presets.len() + 1)
+            self.language.custom_peq_title(self.saved_presets.len() + 1)
         } else {
             raw_name.trim().to_string()
         };
@@ -2547,8 +2697,8 @@ impl MoondropAppView {
         let preset = SavedPreset {
             id: format!("custom-{stamp}"),
             title: title.clone(),
-            author: "My Tuning".to_string(),
-            desc: "Created in Advanced PEQ".to_string(),
+            author: self.language.preset_author_self().to_string(),
+            desc: self.language.preset_desc_self().to_string(),
             source: "Custom".to_string(),
             tags: vec!["Custom".to_string()],
             bands: self.peq_bands.to_vec(),
@@ -2558,9 +2708,13 @@ impl MoondropAppView {
                 self.saved_presets = presets;
                 self.peq_preset_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.set_status_message(format!("Saved \"{title}\" to offline Presets & Tray"), cx);
+                self.set_status_message(self.language.msg_saved_offline(&title), cx);
             }
-            Err(err) => self.set_error_message(format!("Save failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_save_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -2606,6 +2760,7 @@ impl MoondropAppView {
 
         self.community_loading = true;
         self.community_loaded_once = true;
+        self.reset_page_list_scroll();
         self.community_error = None;
         cx.notify();
 
@@ -2634,7 +2789,7 @@ impl MoondropAppView {
                     }
                     Err(err) => {
                         view.community_error = Some(err.clone());
-                        view.set_error_message(format!("Community fetch failed: {err}"), cx);
+                        view.set_error_message(view.language.msg_community_fetch_failed(&err), cx);
                     }
                 }
                 cx.notify();
@@ -2662,9 +2817,9 @@ impl MoondropAppView {
             self.busy = true;
         }
         self.status_message = Some(if flash_to_device {
-            format!("Downloading & flashing \"{title}\"...")
+            self.language.msg_downloading_and_flashing(&title)
         } else {
-            format!("Downloading \"{title}\"...")
+            self.language.msg_downloading(&title)
         });
         self.status_is_error = false;
         cx.notify();
@@ -2710,11 +2865,10 @@ impl MoondropAppView {
                             let after = view.current_peq_snapshot();
                             view.peq_history.push(before, &after);
                             view.peq_dirty = false;
-                            let msg = if view.auto_pre_gain_enabled {
-                                format!("Flashed \"{title}\" (Auto Pre-Gain {applied_pre:.1} dB)")
-                            } else {
-                                format!("Flashed \"{title}\"")
-                            };
+                            let msg = view.language.with_auto_pre_gain(
+                                view.language.msg_flashed(&title),
+                                view.auto_pre_gain_enabled.then_some(applied_pre),
+                            );
                             view.set_status_message(msg, cx);
                         } else {
                             let auto_pre = view
@@ -2729,18 +2883,15 @@ impl MoondropAppView {
                             view.active_tab = NavTab::Peq;
                             view.last_primary_nav_index = 1;
                             view.tab_transition_gen = view.tab_transition_gen.wrapping_add(1);
-                            let msg = if let Some(db) = auto_pre {
-                                format!(
-                                    "Loaded \"{title}\" into PEQ editor (Auto Pre-Gain {db:.1} dB)"
-                                )
-                            } else {
-                                format!("Loaded \"{title}\" into PEQ editor")
-                            };
+                            let msg = view.language.with_auto_pre_gain(
+                                view.language.msg_loaded_into_editor(&title),
+                                auto_pre,
+                            );
                             view.set_status_message(msg, cx);
                         }
                     }
                     Err(err) => {
-                        view.set_error_message(format!("Preset error: {err}"), cx);
+                        view.set_error_message(view.language.msg_preset_failed(&err), cx);
                     }
                 }
                 if flash_to_device {
@@ -2767,7 +2918,7 @@ impl MoondropAppView {
         }
         let title = item.title.clone();
         self.community_saving_uuid = Some(item.uuid.clone());
-        self.status_message = Some(format!("Saving \"{title}\" to app..."));
+        self.status_message = Some(self.language.msg_saving_to_app(&title));
         self.status_is_error = false;
         cx.notify();
 
@@ -2795,13 +2946,10 @@ impl MoondropAppView {
                 match result {
                     Ok(presets) => {
                         view.saved_presets = presets;
-                        view.set_status_message(
-                            format!("Saved \"{title}\" — now available offline in Presets, Tray & Auto Game"),
-                            cx,
-                        );
+                        view.set_status_message(view.language.msg_saved_to_app(&title), cx);
                     }
                     Err(err) => {
-                        view.set_error_message(format!("Save failed: {err}"), cx);
+                        view.set_error_message(view.language.msg_save_failed(&err), cx);
                     }
                 }
             });
@@ -2813,7 +2961,7 @@ impl MoondropAppView {
     pub(crate) fn remove_saved_preset(&mut self, id: &str, cx: &mut Context<Self>) {
         let removed_title = self
             .saved_preset_title(id)
-            .unwrap_or("Saved preset")
+            .unwrap_or(self.language.saved_preset_fallback())
             .to_string();
         match self.backend.remove_saved_preset(id) {
             Ok(presets) => {
@@ -2826,9 +2974,13 @@ impl MoondropAppView {
                 if let Ok(gs) = self.backend.game_mode_status() {
                     self.game_status = gs;
                 }
-                self.set_status_message(format!("Removed \"{removed_title}\" from app"), cx);
+                self.set_status_message(self.language.msg_removed_from_app(&removed_title), cx);
             }
-            Err(err) => self.set_error_message(format!("Remove failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_remove_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -2848,7 +3000,7 @@ impl MoondropAppView {
         self.device_status.active_eq_index = RAYS_PEQ_INDEX;
         self.active_saved_preset_id = Some(id.clone());
         self.busy = true;
-        self.status_message = Some(format!("Flashing saved preset \"{title}\"..."));
+        self.status_message = Some(self.language.msg_flashing(&title));
         self.status_is_error = false;
         cx.notify();
 
@@ -2888,17 +3040,20 @@ impl MoondropAppView {
                         view.peq_history.push(before, &after);
                         view.peq_loaded_from_device = true;
                         view.peq_dirty = false;
-                        let msg = if let Some(db) = auto_pre {
-                            format!("Active saved preset: {title} (Pre-Gain {db:.1} dB)")
-                        } else {
-                            format!("Active saved preset: {title}")
-                        };
+                        let msg = view.language.with_auto_pre_gain(
+                            view.language.msg_saved_preset_active(&title),
+                            auto_pre,
+                        );
                         view.set_status_message(msg, cx);
                     }
                     Err(err) => {
                         view.device_status.active_eq_index = prev_eq;
                         view.active_saved_preset_id = prev_saved;
-                        view.set_error_message(format!("Flash failed: {err}"), cx);
+                        view.set_error_message(
+                            view.language
+                                .msg_flash_failed(&view.language.describe_error(&err)),
+                            cx,
+                        );
                     }
                 }
                 view.finish_busy(window, cx);
@@ -2949,15 +3104,10 @@ impl MoondropAppView {
         self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
         self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.main_smooth_scroll.reset();
-        self.back_to_top_visible = false;
-        let msg = if let Some(db) = auto_pre {
-            format!(
-                "Loaded \"{}\" into PEQ editor (Auto Pre-Gain {db:.1} dB)",
-                preset.title
-            )
-        } else {
-            format!("Loaded \"{}\" into PEQ editor", preset.title)
-        };
+        let msg = self.language.with_auto_pre_gain(
+            self.language.msg_loaded_into_editor(&preset.title),
+            auto_pre,
+        );
         self.set_status_message(msg, cx);
     }
 
@@ -2969,14 +3119,18 @@ impl MoondropAppView {
                 self.game_status = status;
                 self.set_status_message(
                     if enabled {
-                        "Auto-Detect Game Mode enabled"
+                        self.language.msg_game_mode_on()
                     } else {
-                        "Auto-Detect Game Mode paused"
+                        self.language.msg_game_mode_off()
                     },
                     cx,
                 );
             }
-            Err(err) => self.set_status_message(format!("Game mode error: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_game_mode_error(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -2986,14 +3140,18 @@ impl MoondropAppView {
                 self.game_status = status;
                 self.set_status_message(
                     if revert {
-                        "Will revert to default preset when game exits"
+                        self.language.msg_revert_on()
                     } else {
-                        "Will keep game preset after exit"
+                        self.language.msg_revert_off()
                     },
                     cx,
                 );
             }
-            Err(err) => self.set_status_message(format!("Game mode error: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_game_mode_error(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -3006,14 +3164,16 @@ impl MoondropAppView {
             Ok(status) => {
                 self.game_status = status;
                 self.set_status_message(
-                    format!(
-                        "Exit revert preset set to {}",
-                        preset_short_name(preset_index)
-                    ),
+                    self.language
+                        .msg_exit_preset_set(self.language.preset_short_name(preset_index)),
                     cx,
                 );
             }
-            Err(err) => self.set_status_message(format!("Game mode error: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_game_mode_error(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -3021,7 +3181,7 @@ impl MoondropAppView {
         let raw_exe = self.game_exe_input.read(cx).value().to_string();
         let norm_exe = normalize_exe_name(&raw_exe);
         if norm_exe.is_empty() {
-            self.set_status_message("Enter or pick a game .exe first (e.g. cs2.exe)", cx);
+            self.set_status_message(self.language.msg_enter_exe_first(), cx);
             return;
         }
         let saved_id = self.game_selected_saved_preset_id.clone();
@@ -3030,7 +3190,7 @@ impl MoondropAppView {
         } else if let Some(idx) = self.game_selected_preset {
             idx
         } else {
-            self.set_status_message("Choose an EQ preset to assign to this game first", cx);
+            self.set_status_message(self.language.msg_choose_eq_first(), cx);
             return;
         };
         let raw_display = self.game_display_input.read(cx).value().to_string();
@@ -3039,7 +3199,7 @@ impl MoondropAppView {
             .as_deref()
             .and_then(|id| self.saved_preset_title(id))
             .map(|t| format!("★ {t}"))
-            .unwrap_or_else(|| preset_short_name(preset_idx).to_string());
+            .unwrap_or_else(|| self.language.preset_short_name(preset_idx).to_string());
 
         match self.backend.upsert_game_rule_with_saved(
             &norm_exe,
@@ -3060,11 +3220,16 @@ impl MoondropAppView {
                 self.game_selected_preset = None;
                 self.game_selected_saved_preset_id = None;
                 self.set_status_message(
-                    format!("Assigned: {display_name} ({norm_exe}) → {target_label}"),
+                    self.language
+                        .msg_rule_assigned(&display_name, &norm_exe, &target_label),
                     cx,
                 );
             }
-            Err(err) => self.set_status_message(format!("Rule save failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_rule_save_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -3088,14 +3253,19 @@ impl MoondropAppView {
                 self.game_status = status;
                 self.sync_stat_change_trackers(true);
                 self.set_status_message(
-                    format!(
-                        "{display_name}: {}",
-                        if enabled { "enabled" } else { "disabled" }
-                    ),
+                    if enabled {
+                        self.language.msg_rule_enabled(display_name)
+                    } else {
+                        self.language.msg_rule_disabled(display_name)
+                    },
                     cx,
                 );
             }
-            Err(err) => self.set_status_message(format!("Rule update failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_rule_save_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -3111,10 +3281,7 @@ impl MoondropAppView {
         self.game_display_input.update(cx, |s, cx| {
             s.set_value(display_name.to_string(), window, cx)
         });
-        self.set_status_message(
-            format!("Selected {display_name} — now pick an EQ preset and click Assign Rule"),
-            cx,
-        );
+        self.set_status_message(self.language.msg_game_selected_pick_eq(display_name), cx);
     }
 
     pub(crate) fn load_rule_into_form(
@@ -3137,7 +3304,7 @@ impl MoondropAppView {
             Some(preset_index)
         };
         self.game_selected_saved_preset_id = saved_preset_id;
-        self.set_status_message(format!("Loaded {exe_name} into editor"), cx);
+        self.set_status_message(self.language.msg_rule_loaded(exe_name), cx);
     }
 
     pub(crate) fn delete_game_rule(&mut self, exe_name: &str, cx: &mut Context<Self>) {
@@ -3145,20 +3312,29 @@ impl MoondropAppView {
             Ok(status) => {
                 self.game_status = status;
                 self.sync_stat_change_trackers(true);
-                self.set_status_message(format!("Removed rule: {exe_name}"), cx);
+                self.set_status_message(self.language.msg_rule_removed(exe_name), cx);
             }
-            Err(err) => self.set_status_message(format!("Delete failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_remove_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
     pub(crate) fn reset_game_rules(&mut self, cx: &mut Context<Self>) {
+        self.game_confirm_clear = false;
         match self.backend.reset_game_rules() {
             Ok(status) => {
                 self.game_status = status;
                 self.sync_stat_change_trackers(true);
-                self.set_status_message("Cleared all game rules", cx);
+                self.set_status_message(self.language.msg_rules_cleared(), cx);
             }
-            Err(err) => self.set_status_message(format!("Clear failed: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_remove_failed(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -3168,6 +3344,9 @@ impl MoondropAppView {
         cx: &mut Context<Self>,
     ) {
         self.game_picker_open = !self.game_picker_open;
+        self.running_exes_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.running_exes_smooth_scroll.reset();
         if self.game_picker_open {
             self.game_picker_open_gen = self.game_picker_open_gen.wrapping_add(1);
             self.refresh_running_exes(window, cx);
@@ -3207,7 +3386,7 @@ impl MoondropAppView {
     ) {
         self.game_exe_input
             .update(cx, |s, cx| s.set_value(exe.to_string(), window, cx));
-        self.set_status_message(format!("Selected {exe}"), cx);
+        self.set_status_message(self.language.msg_exe_selected(exe), cx);
     }
 
     // --- Settings & Live Tray Icon Editor actions ---
@@ -3286,7 +3465,7 @@ impl MoondropAppView {
                 let msg = self.strings().toast_opened_config_folder;
                 self.set_status_message(msg, cx);
             }
-            Err(err) => self.set_error_message(format!("Open folder failed: {err}"), cx),
+            Err(err) => self.set_error_message(self.language.msg_open_folder_failed(&err), cx),
         }
     }
 
@@ -3314,7 +3493,11 @@ impl MoondropAppView {
                 };
                 self.set_status_message(msg, cx);
             }
-            Err(err) => self.set_status_message(format!("Autostart error: {err}"), cx),
+            Err(err) => self.set_error_message(
+                self.language
+                    .msg_autostart_error(&self.language.describe_error(&err)),
+                cx,
+            ),
         }
     }
 
@@ -3360,7 +3543,11 @@ impl MoondropAppView {
                 self.set_status_message(msg, cx);
             }
             Err(err) => {
-                self.set_status_message(format!("Failed to save tray icon: {err}"), cx);
+                self.set_error_message(
+                    self.language
+                        .msg_icon_failed(&self.language.describe_error(&err)),
+                    cx,
+                );
             }
         }
     }
@@ -3376,7 +3563,11 @@ impl MoondropAppView {
                 self.set_status_message(msg, cx);
             }
             Err(err) => {
-                self.set_status_message(format!("Failed to reset tray icon: {err}"), cx);
+                self.set_error_message(
+                    self.language
+                        .msg_icon_failed(&self.language.describe_error(&err)),
+                    cx,
+                );
             }
         }
     }
@@ -3723,7 +3914,7 @@ impl MoondropAppView {
                 if let Some(meta) = PRESETS.iter().find(|p| p.index == hw_idx) {
                     let is_active = connected && active_eq_index == hw_idx;
                     quick_items.push(QuickAccessItem {
-                        label: meta.title.to_string(),
+                        label: s.hw_title(meta.index, meta.title).to_string(),
                         is_active,
                         target: QuickAccessTarget::Hardware(hw_idx),
                     });
@@ -4356,11 +4547,10 @@ impl Render for MoondropAppView {
         let tab_gen = self.tab_transition_gen;
         let animated_content = if tab_gen == 0 {
             // Rule (Page load): no entrance animation on initial load.
-            div().w_full().child(active_content).into_any_element()
+            page_slot().child(active_content).into_any_element()
         } else {
-            div()
+            page_slot()
                 .relative()
-                .w_full()
                 .child(active_content)
                 .with_animation(
                     ("tab-content-enter", tab_gen),
@@ -4372,18 +4562,6 @@ impl Render for MoondropAppView {
 
         let scroll_offset_y: f32 = self.main_scroll_handle.offset().y.into();
         let scroll_max_y: f32 = self.main_scroll_handle.max_offset().y.into();
-        let show_back_to_top = motion::should_show_back_to_top(scroll_offset_y, scroll_max_y);
-        if show_back_to_top && !self.back_to_top_visible {
-            self.back_to_top_anim_gen = self.back_to_top_anim_gen.wrapping_add(1);
-        }
-        self.back_to_top_visible = show_back_to_top;
-        let back_to_top_anim_gen = self.back_to_top_anim_gen;
-        let back_to_top_label = self.strings().back_to_top;
-        let back_to_top_bottom_target = if self.status_message.is_some() {
-            54.0_f32
-        } else {
-            14.0_f32
-        };
 
         let scroll_inner = div()
             .id("main-content-scroll-area")
@@ -4394,11 +4572,9 @@ impl Render for MoondropAppView {
             .track_scroll(&self.main_scroll_handle)
             .lock_scroll_axis()
             .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .h_auto()
-                    .min_h_full()
+                // Fills the panel, and only grows past it (so the panel scrolls) when the
+                // window is too small for the page's fixed controls.
+                page_slot()
                     .on_scroll(cx.listener(|this, event, window, cx| {
                         this.handle_scroll_wheel_for(ScrollTarget::Main, event, window, cx);
                     }))
@@ -4489,80 +4665,6 @@ impl Render for MoondropAppView {
                                         false,
                                     ))
                                     .vertical_scrollbar(&self.main_scroll_handle)
-                                    // Floating "Back to Top" pill (appears past 260px, cleanly avoids Toast & Gain dock)
-                                    .when(show_back_to_top, |el| {
-                                        let pill = div()
-                                            .id("main-back-to-top-btn")
-                                            .relative()
-                                            .occlude()
-                                            .h(px(30.0))
-                                            .pl(px(9.0))
-                                            .pr(px(11.0))
-                                            .rounded(px(99.0))
-                                            .bg(rgba(0x191b1ff5))
-                                            .border_1()
-                                            .border_color(rgb(0x2a2e38))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(rgb(palette::TEXT_PRIMARY))
-                                            .hover(|s| {
-                                                s.bg(rgb(palette::BG_HOVER))
-                                                    .border_color(rgba(
-                                                        palette::ACCENT_BORDER_STRONG,
-                                                    ))
-                                                    .text_color(rgb(palette::ACCENT))
-                                            })
-                                            .active(|s| s.bg(rgb(palette::BG_PANEL)))
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                cx.stop_propagation();
-                                                this.scroll_main_to_top(window, cx);
-                                            }))
-                                            .child(
-                                                div().size(px(12.0)).flex_shrink_0().child(
-                                                    canvas(
-                                                        |_b, _w, _cx| (),
-                                                        move |bounds: Bounds<Pixels>,
-                                                              _s,
-                                                              window,
-                                                              _cx| {
-                                                            paint_arrow_up_icon(
-                                                                bounds,
-                                                                palette::ACCENT,
-                                                                window,
-                                                            );
-                                                        },
-                                                    )
-                                                    .size_full(),
-                                                ),
-                                            )
-                                            .child(back_to_top_label)
-                                            .with_animation(
-                                                ("main-back-to-top-enter", back_to_top_anim_gen),
-                                                motion::enter_animation(motion::DURATION_MICRO),
-                                                |btn, t| {
-                                                    btn.opacity(t).top(px(
-                                                        motion::SLIDE_BACK_TO_TOP_PX * (1.0 - t),
-                                                    ))
-                                                },
-                                            );
-
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .right(px(18.0))
-                                                .with_spring(
-                                                    "main-back-to-top-bottom",
-                                                    SpringAnimation::new(motion::SPRING_SNAP)
-                                                        .to(back_to_top_bottom_target),
-                                                    |wrap, bottom_px| wrap.bottom(px(bottom_px)),
-                                                )
-                                                .child(pill),
-                                        )
-                                    })
                                     // Non-layout-shifting floating toast in bottom-right of main panel
                                     .when_some(self.status_message.clone(), |el, msg| {
                                         let is_error = self.status_is_error;
@@ -4644,6 +4746,16 @@ impl Render for MoondropAppView {
                     .child(self.render_bottom_dock(cx)),
             )
     }
+}
+
+/// Full-height column that never shrinks below its content's natural height.
+pub(crate) fn page_slot() -> gpui_kit::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_grow_1()
+        .flex_shrink_0()
 }
 
 #[derive(Clone, Copy)]
@@ -4821,30 +4933,6 @@ fn render_sidebar_web_hub_button(
             this.open_web_hub_backup();
         }))
         .child(label)
-}
-
-fn paint_arrow_up_icon(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {
-    let ox = bounds.origin.x.as_f32();
-    let oy = bounds.origin.y.as_f32();
-    let w = bounds.size.width.as_f32();
-    let h = bounds.size.height.as_f32();
-    let p = |nx: f32, ny: f32| point(px(ox + nx * w), px(oy + ny * h));
-    let color = rgb(color_hex);
-
-    let mut stem = PathBuilder::stroke(px(1.5));
-    stem.move_to(p(0.50, 0.84));
-    stem.line_to(p(0.50, 0.20));
-    if let Ok(path) = stem.build() {
-        window.paint_path(path, color);
-    }
-
-    let mut head = PathBuilder::stroke(px(1.5));
-    head.move_to(p(0.22, 0.46));
-    head.line_to(p(0.50, 0.18));
-    head.line_to(p(0.78, 0.46));
-    if let Ok(path) = head.build() {
-        window.paint_path(path, color);
-    }
 }
 
 fn paint_brand_mark(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {
@@ -5111,6 +5199,201 @@ fn paint_rail_icon(bounds: Bounds<Pixels>, tab: NavTab, color_hex: u32, window: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens the real main view in a headless window of the given size.
+    async fn open_test_view(
+        cx: &mut gpui_kit::TestAppContext,
+        lang: Language,
+        width: f32,
+        height: f32,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<MoondropAppView>) {
+        let dir = std::env::temp_dir().join(format!(
+            "moondrop_ui_{}_{}_{height}",
+            std::process::id(),
+            lang.code()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hid = crate::hid::HidManager::new().expect("hid manager");
+        let backend = Arc::new(AppBackend::new_with_data_dir(hid, Some(dir)));
+        backend.set_language(lang);
+        for exe in [
+            "cs2.exe",
+            "osu!.exe",
+            "r5apex.exe",
+            "eldenring.exe",
+            "bf1.exe",
+        ] {
+            backend
+                .upsert_game_rule_with_saved(exe, exe, 3, None, true)
+                .unwrap();
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_dark_theme(cx);
+        });
+        let (handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(width), px(height)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| MoondropAppView::new(backend, None, None, window, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open test window");
+        (handle, view)
+    }
+
+    /// Renders every page, section and state; returns `(name, page overflow, list box height)`.
+    fn measure_pages(
+        cx: &mut gpui_kit::TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        view: &Entity<MoondropAppView>,
+    ) -> Vec<(String, f32, f32)> {
+        use gpui_kit::test::TestWindowExt as _;
+        type Setup = Box<dyn Fn(&mut MoondropAppView)>;
+        let mut states: Vec<(String, Setup)> = Vec::new();
+        for section in PresetsSection::ALL {
+            states.push((
+                format!("Presets/{section:?}"),
+                Box::new(move |v| {
+                    v.active_tab = NavTab::Presets;
+                    v.presets_section = section;
+                }),
+            ));
+        }
+        for section in SettingsSection::ALL {
+            states.push((
+                format!("Settings/{section:?}"),
+                Box::new(move |v| {
+                    v.active_tab = NavTab::Settings;
+                    v.settings_section = section;
+                }),
+            ));
+        }
+        for tab in [NavTab::Peq, NavTab::Community, NavTab::GameMode] {
+            states.push((format!("{tab:?}"), Box::new(move |v| v.active_tab = tab)));
+        }
+        states.push((
+            "GameMode/running+confirm".into(),
+            Box::new(|v| {
+                v.active_tab = NavTab::GameMode;
+                v.game_picker_open = true;
+                v.game_confirm_clear = true;
+                v.running_exes = (0..80).map(|i| format!("program-{i}.exe")).collect();
+            }),
+        ));
+
+        states
+            .into_iter()
+            .map(|(name, setup)| {
+                cx.update_window(handle, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        setup(v);
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    let v = view.read(cx);
+                    let list = if v.active_tab == NavTab::GameMode {
+                        &v.game_rules_scroll_handle
+                    } else {
+                        &v.page_list_scroll_handle
+                    };
+                    (
+                        name,
+                        v.main_scroll_handle.max_offset().y.into(),
+                        list.bounds().size.height.into(),
+                    )
+                })
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    async fn eq_dropdown_assigns_the_chosen_preset(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (handle, view) = open_test_view(cx, Language::En, 1080.0, 740.0).await;
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.active_tab = NavTab::GameMode;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).game_selected_preset, None);
+            window.click("form-eq-select", cx);
+            window.render_frame(cx);
+            let item = window
+                .within("popup-menu")
+                .find_by_label("FPS 2")
+                .bounds()
+                .center();
+            gpui_kit::test::TestEventExt::pointer_down(window, item, MouseButton::Left, cx);
+            gpui_kit::test::TestEventExt::pointer_up(window, item, MouseButton::Left, cx);
+            assert_eq!(view.read(cx).game_selected_preset, Some(4));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn every_page_fits_the_default_window_without_scrolling(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let mut overflowing = Vec::new();
+        for lang in Language::ALL {
+            let (handle, view) = open_test_view(cx, lang, 1080.0, 740.0).await;
+            for (name, overflow, _list) in measure_pages(cx, handle, &view) {
+                if overflow > 0.5 {
+                    overflowing.push(format!("{} {name}: {overflow:.0}px", lang.code()));
+                }
+            }
+        }
+        assert!(overflowing.is_empty(), "pages scroll: {overflowing:#?}");
+    }
+
+    #[test]
+    fn text_colors_meet_aa_contrast() {
+        fn luminance(hex: u32) -> f32 {
+            let channel = |shift: u32| {
+                let c = ((hex >> shift) & 0xFF) as f32 / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        for text in [
+            palette::TEXT_PRIMARY,
+            palette::TEXT_SECONDARY,
+            palette::TEXT_MUTED,
+        ] {
+            for surface in [
+                palette::BG_APP,
+                palette::BG_PANEL,
+                palette::BG_TOPBAR_CONTROL,
+                palette::BG_TILE,
+                palette::BG_HOVER,
+                palette::BG_NAV_ACTIVE,
+            ] {
+                let ratio = (luminance(text) + 0.05) / (luminance(surface) + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "#{text:06x} on #{surface:06x} is {ratio:.2}:1"
+                );
+            }
+        }
+    }
 
     #[test]
     fn nav_tab_metadata_covers_all_four_views() {

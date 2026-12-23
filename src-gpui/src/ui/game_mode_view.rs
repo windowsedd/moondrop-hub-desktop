@@ -1,21 +1,26 @@
-use gpui_kit::base::InteractiveElementExt as _;
+use std::rc::Rc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle, SharedString,
+    div, prelude::FluentBuilder as _, px, rgb, rgba, Anchor, AnimationExt as _, App, Context,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     SpringAnimation, StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::game_detector::{normalize_exe_name, GameRule, KNOWN_GAME_CATALOG};
+use crate::i18n::Language;
 use crate::saved_presets::{compact_preset_title, SavedPreset};
 use crate::state::{preset_short_name, PRESETS};
 
 use super::game_icons::{game_icon_for_exe, game_icon_for_rule, render_game_icon};
-use super::{motion, palette, render_scroll_edge_feathers, MoondropAppView, ScrollTarget};
+use super::{
+    motion, page_slot, palette, render_list_box, render_sliding_segmented_control, MoondropAppView,
+    ScrollTarget, SegmentedOption, SegmentedTone,
+};
 
 /// Preset selector ordering tailored for Game Mode rule mapping (`FPS 1`, `FPS 2`, `Music`, `3A Cinema`, `Default`).
 pub const GAME_MODE_PRESET_ORDER: [u8; 5] = [3, 4, 1, 2, 0];
@@ -62,6 +67,7 @@ fn preset_accent_hex(preset_index: u8) -> u32 {
 }
 
 fn rule_target_label(
+    lang: Language,
     rule: &GameRule,
     official_presets: &[SavedPreset],
     saved_presets: &[SavedPreset],
@@ -75,7 +81,7 @@ fn rule_target_label(
             return format!("★ {}", compact_preset_title(&saved.title));
         }
     }
-    preset_short_name(rule.preset_index).to_string()
+    lang.preset_short_name(rule.preset_index).to_string()
 }
 
 /// Renders the Auto Game Mode view: master toggles, live detection pill, Add/Map Game form
@@ -86,6 +92,8 @@ pub fn render_game_mode_view(
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
     let s = view.strings();
+    let lang = view.language;
+    let confirm_clear = view.game_confirm_clear;
     let status = &view.game_status;
     let enabled = status.enabled;
     let revert_on_exit = status.revert_on_exit;
@@ -102,9 +110,14 @@ pub fn render_game_mode_view(
         .filter(|r| {
             rule_matches_query(r, &search_query)
                 || (!needle_lc.is_empty()
-                    && rule_target_label(r, &view.official_presets, &view.saved_presets)
-                        .to_ascii_lowercase()
-                        .contains(&needle_lc))
+                    && rule_target_label(
+                        view.language,
+                        r,
+                        &view.official_presets,
+                        &view.saved_presets,
+                    )
+                    .to_ascii_lowercase()
+                    .contains(&needle_lc))
         })
         .cloned()
         .collect();
@@ -123,7 +136,7 @@ pub fn render_game_mode_view(
         .or_else(|| {
             status
                 .active_rule_preset
-                .map(|i| preset_short_name(i).to_string())
+                .map(|i| view.language.preset_short_name(i).to_string())
         });
 
     let picker_open = view.game_picker_open;
@@ -131,25 +144,23 @@ pub fn render_game_mode_view(
     let exe_input_query = view.game_exe_input.read(cx).value().to_string();
     let filtered_running = filter_running_exes(&view.running_exes, &exe_input_query);
 
-    div()
-        .w_full()
+    page_slot()
         .px(px(24.0))
-        .py(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
+        .py(px(16.0))
+        .gap(px(12.0))
         .child(
             // 1. Engine controls + live Active Game pill card
             div()
                 .w_full()
-                .p(px(16.0))
+                .px(px(16.0))
+                .py(px(12.0))
                 .rounded(px(10.0))
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
                 .border_color(rgb(palette::BORDER))
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(10.0))
                 .child(
                     div()
                         .w_full()
@@ -182,13 +193,13 @@ pub fn render_game_mode_view(
                             detected_game,
                             detected_exe,
                             detected_preset,
-                            s,
+                            lang,
                         )),
                 )
                 .child(
                     div()
                         .w_full()
-                        .pt(px(12.0))
+                        .pt(px(10.0))
                         .border_t_1()
                         .border_color(rgb(palette::BORDER_SUBTLE))
                         .flex()
@@ -240,7 +251,7 @@ pub fn render_game_mode_view(
                                         "default-revert-preset-{preset_idx}"
                                     )))
                                     .xsmall()
-                                    .label(preset_short_name(preset_idx))
+                                    .label(lang.preset_short_name(preset_idx))
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         this.set_game_mode_default_preset(preset_idx, cx);
                                     }));
@@ -257,17 +268,20 @@ pub fn render_game_mode_view(
             // Split 2-column Studio Obsidian workbench: Left = Assign Game → EQ, Right = Your Assigned Rules
             div()
                 .w_full()
+                .flex_grow_1()
+                .flex_shrink_0()
                 .flex()
                 .flex_wrap()
-                .items_start()
-                .gap(px(14.0))
+                .items_stretch()
+                .gap(px(12.0))
                 .child(
                     // 2. Add / Map Game form + Running .exe picker
                     div()
                         .flex_1()
-                        .min_w(px(360.0))
-                        .overflow_hidden()
-                        .p(px(16.0))
+                        .flex_grow(0.7)
+                        .min_w(px(300.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
                         .rounded(px(10.0))
                         .bg(rgb(palette::BG_TILE))
                         .border_1()
@@ -277,236 +291,59 @@ pub fn render_game_mode_view(
                         .gap(px(12.0))
                         .child(
                             div()
-                                .w_full()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette::TEXT_PRIMARY))
-                                                .child(s.game_assign_title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                                .child(s.game_assign_steps),
-                                        ),
-                                )
-                                .child(
-                                    div().flex_shrink_0().child(
-                                        Button::new("toggle-running-exe-picker")
-                                            .secondary()
-                                            .small()
-                                            .loading(picker_loading)
-                                            .label(if picker_open {
-                                                s.game_hide_running
-                                            } else {
-                                                s.game_show_running
-                                            })
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.toggle_running_exe_picker(window, cx);
-                                            })),
-                                    ),
-                                ),
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette::TEXT_PRIMARY))
+                                .child(s.game_assign_title),
                         )
+                        .child(render_game_source_bar(
+                            picker_open,
+                            picker_loading,
+                            lang,
+                            cx,
+                        ))
+                        .child(render_list_box(
+                            "game-source-list",
+                            ScrollTarget::RunningExes,
+                            &view.running_exes_scroll_handle,
+                            palette::BG_TILE,
+                            palette::BG_PANEL,
+                            if picker_open {
+                                render_running_exe_chips(&filtered_running, picker_loading, s, cx)
+                                    .into_any_element()
+                            } else {
+                                render_common_game_chips(&exe_input_query, cx).into_any_element()
+                            },
+                            cx,
+                        ))
+                        .child(Input::new(&view.game_exe_input).small())
+                        .child(Input::new(&view.game_display_input).small())
                         .child(
                             div()
                                 .w_full()
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(210.0))
-                                        .child(Input::new(&view.game_exe_input).small()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(190.0))
-                                        .child(Input::new(&view.game_display_input).small()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(palette::TEXT_MUTED))
-                                        .child(s.game_quick_fill_hint),
-                                )
-                                .child(div().w_full().flex().flex_wrap().gap(px(6.0)).children(
-                                    KNOWN_GAME_CATALOG.iter().enumerate().map(
-                                        |(c_idx, (exe, title))| {
-                                            let is_filled =
-                                                normalize_exe_name(&exe_input_query) == *exe;
-                                            let exe_str = (*exe).to_string();
-                                            let title_str = (*title).to_string();
-                                            let icon = game_icon_for_exe(exe);
-
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "quick-fill-game-{c_idx}"
-                                                )))
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .rounded(px(6.0))
-                                                .bg(if is_filled {
-                                                    rgba(palette::ACCENT_SOFT)
-                                                } else {
-                                                    rgb(palette::BG_PANEL)
-                                                })
-                                                .border_1()
-                                                .border_color(if is_filled {
-                                                    rgb(palette::ACCENT)
-                                                } else {
-                                                    rgb(palette::BORDER_PANEL)
-                                                })
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(rgb(palette::BG_HOVER))
-                                                        .border_color(rgb(palette::ACCENT))
-                                                })
-                                                .active(|s| s.bg(rgb(palette::BG_PANEL)))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .when_some(icon, |chip, img_arc| {
-                                                    chip.child(render_game_icon(
-                                                        img_arc, 16.0, 4.0, 0xffffff22,
-                                                    ))
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(if is_filled {
-                                                            rgb(palette::TEXT_PRIMARY)
-                                                        } else {
-                                                            rgb(palette::TEXT_SECONDARY)
-                                                        })
-                                                        .child(*title),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, window, cx| {
-                                                        this.quick_fill_game(
-                                                            &exe_str, &title_str, window, cx,
-                                                        );
-                                                    },
-                                                ))
+                                .gap(px(8.0))
+                                .child(div().flex_1().min_w_0().child({
+                                    let weak = cx.weak_entity();
+                                    render_eq_dropdown(
+                                        "form-eq-select",
+                                        lang,
+                                        selected_preset,
+                                        view.game_selected_saved_preset_id.clone(),
+                                        &view.official_presets,
+                                        &view.saved_presets,
+                                        move |choice, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                (
+                                                    this.game_selected_preset,
+                                                    this.game_selected_saved_preset_id,
+                                                ) = choice.into_selection();
+                                                cx.notify();
+                                            });
                                         },
-                                    ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(
-                                                    if selected_preset.is_none()
-                                                        && selected_saved_id.is_none()
-                                                    {
-                                                        rgb(palette::WARNING)
-                                                    } else {
-                                                        rgb(palette::TEXT_SECONDARY)
-                                                    },
-                                                )
-                                                .child(
-                                                    if selected_preset.is_none()
-                                                        && selected_saved_id.is_none()
-                                                    {
-                                                        s.game_pick_eq_prompt
-                                                    } else {
-                                                        s.game_assigned_eq_label
-                                                    },
-                                                ),
-                                        )
-                                        .children(GAME_MODE_PRESET_ORDER.into_iter().map(
-                                            |preset_idx| {
-                                                let is_selected = selected_saved_id.is_none()
-                                                    && selected_preset == Some(preset_idx);
-                                                let btn = Button::new(SharedString::from(format!(
-                                                    "form-preset-{preset_idx}"
-                                                )))
-                                                .small()
-                                                .label(preset_short_name(preset_idx))
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _window, cx| {
-                                                        this.game_selected_preset =
-                                                            Some(preset_idx);
-                                                        this.game_selected_saved_preset_id = None;
-                                                        cx.notify();
-                                                    },
-                                                ));
-                                                if is_selected {
-                                                    btn.primary()
-                                                } else {
-                                                    btn.secondary()
-                                                }
-                                            },
-                                        ))
-                                        .children(
-                                            view.official_presets
-                                                .iter()
-                                                .chain(view.saved_presets.iter())
-                                                .enumerate()
-                                                .map(|(s_idx, saved)| {
-                                                    let is_selected = selected_saved_id
-                                                        == Some(saved.id.as_str());
-                                                    let id_click = saved.id.clone();
-                                                    let btn = Button::new(SharedString::from(
-                                                        format!("form-saved-preset-{s_idx}"),
-                                                    ))
-                                                    .small()
-                                                    .label(format!(
-                                                        "★ {}",
-                                                        compact_preset_title(&saved.title)
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev, _window, cx| {
-                                                            this.game_selected_preset = None;
-                                                            this.game_selected_saved_preset_id =
-                                                                Some(id_click.clone());
-                                                            cx.notify();
-                                                        },
-                                                    ));
-                                                    if is_selected {
-                                                        btn.primary()
-                                                    } else {
-                                                        btn.secondary()
-                                                    }
-                                                }),
-                                        ),
-                                )
+                                    )
+                                }))
                                 .child(
                                     Button::new("add-update-game-rule")
                                         .primary()
@@ -521,24 +358,15 @@ pub fn render_game_mode_view(
                                             this.submit_game_rule_form(window, cx);
                                         })),
                                 ),
-                        )
-                        .child(render_running_exe_picker(
-                            picker_open,
-                            &filtered_running,
-                            view.running_exes.len(),
-                            picker_loading,
-                            &view.running_exes_scroll_handle,
-                            s,
-                            cx,
-                        )),
+                        ),
                 )
                 .child(
                     // 3. Searchable rules list card
                     div()
                         .flex_1()
-                        .min_w(px(320.0))
-                        .overflow_hidden()
-                        .p(px(16.0))
+                        .min_w(px(400.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
                         .rounded(px(10.0))
                         .bg(rgb(palette::BG_TILE))
                         .border_1()
@@ -584,117 +412,123 @@ pub fn render_game_mode_view(
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
+                                        // Same overall width as at rest, so the search box gives up the room
+                                        // and Cancel lands on the spot "Clear All" occupied.
+                                        .when(confirm_clear && total_rules > 0, |row| {
+                                            row.w(px(310.0))
+                                        })
                                         .child(
                                             div()
-                                                .w(px(230.0))
+                                                .map(|el| {
+                                                    if confirm_clear && total_rules > 0 {
+                                                        el.flex_1().min_w_0()
+                                                    } else {
+                                                        el.w(px(230.0))
+                                                    }
+                                                })
                                                 .child(Input::new(&view.game_search_input).small()),
                                         )
-                                        .child(
+                                        .child(if confirm_clear && total_rules > 0 {
+                                            // Cancel sits where "Clear All" was, so an accidental
+                                            // double-click cancels instead of deleting everything.
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    Button::new("confirm-clear-game-rules")
+                                                        .danger()
+                                                        .small()
+                                                        .label(lang.game_confirm_clear(total_rules))
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.reset_game_rules(cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("cancel-clear-game-rules")
+                                                        .secondary()
+                                                        .min_w(px(72.0))
+                                                        .small()
+                                                        .label(s.settings_cancel_btn)
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.game_confirm_clear = false;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .into_any_element()
+                                        } else {
                                             Button::new("reset-game-rules")
                                                 .secondary()
                                                 .small()
                                                 .disabled(total_rules == 0)
                                                 .label(s.game_clear_all)
                                                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    this.reset_game_rules(cx);
-                                                })),
-                                        ),
+                                                    this.game_confirm_clear = true;
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element()
+                                        }),
                                 ),
                         )
-                        .child({
-                            let rules_offset_y: f32 =
-                                view.game_rules_scroll_handle.offset().y.into();
-                            let rules_max_y: f32 =
-                                view.game_rules_scroll_handle.max_offset().y.into();
+                        .child(render_list_box(
+                            "game-rules-scroll",
+                            ScrollTarget::GameRules,
+                            &view.game_rules_scroll_handle,
+                            palette::BG_TILE,
+                            palette::BG_PANEL,
                             div()
-                                .relative()
                                 .w_full()
-                                .rounded(px(8.0))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .id("game-rules-scroll")
-                                        .w_full()
-                                        .max_h(px(340.0))
-                                        .overflow_y_scroll()
-                                        .track_scroll(&view.game_rules_scroll_handle)
-                                        .lock_scroll_axis()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.0))
-                                                .on_scroll(cx.listener(
-                                                    |this, event, window, cx| {
-                                                        this.handle_scroll_wheel_for(
-                                                            ScrollTarget::GameRules,
-                                                            event,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .when(filtered_rules.is_empty(), |list| {
-                                                    list.child(
-                                                        div()
-                                                            .w_full()
-                                                            .px(px(16.0))
-                                                            .py(px(22.0))
-                                                            .rounded(px(8.0))
-                                                            .bg(rgb(palette::BG_PANEL))
-                                                            .border_1()
-                                                            .border_color(rgb(
-                                                                palette::BORDER_PANEL,
-                                                            ))
-                                                            .text_center()
-                                                            .text_size(px(12.0))
-                                                            .text_color(rgb(palette::TEXT_MUTED))
-                                                            .child(if total_rules == 0 {
-                                                                s.game_rules_empty
-                                                            } else {
-                                                                s.game_rules_no_match
-                                                            }),
-                                                    )
-                                                })
-                                                .children(
-                                                    filtered_rules.into_iter().enumerate().map(
-                                                        |(idx, rule)| {
-                                                            let is_newly_added =
-                                                                view.game_rule_add_gen > 0
-                                                                    && view
-                                                                        .last_added_game_rule_exe
-                                                                        .as_deref()
-                                                                        .is_some_and(|e| {
-                                                                            e.eq_ignore_ascii_case(
-                                                                                &rule.exe_name,
-                                                                            )
-                                                                        });
-                                                            render_game_rule_row(
-                                                                idx,
-                                                                rule,
-                                                                &view.official_presets,
-                                                                &view.saved_presets,
-                                                                status.detected_exe.as_deref(),
-                                                                is_newly_added,
-                                                                view.game_rule_add_gen,
-                                                                s,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    ),
-                                                ),
-                                        ),
-                                )
-                                .child(render_scroll_edge_feathers(
-                                    rules_offset_y,
-                                    rules_max_y,
-                                    palette::BG_TILE,
-                                    palette::BG_PANEL,
-                                    true,
-                                ))
-                                .vertical_scrollbar(&view.game_rules_scroll_handle)
-                        }),
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .when(filtered_rules.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(16.0))
+                                            .py(px(22.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(palette::BG_PANEL))
+                                            .border_1()
+                                            .border_color(rgb(palette::BORDER_PANEL))
+                                            .text_center()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(palette::TEXT_MUTED))
+                                            .child(if total_rules == 0 {
+                                                s.game_rules_empty
+                                            } else {
+                                                s.game_rules_no_match
+                                            }),
+                                    )
+                                })
+                                .children(filtered_rules.into_iter().enumerate().map(
+                                    |(idx, rule)| {
+                                        let is_newly_added = view.game_rule_add_gen > 0
+                                            && view
+                                                .last_added_game_rule_exe
+                                                .as_deref()
+                                                .is_some_and(|e| {
+                                                    e.eq_ignore_ascii_case(&rule.exe_name)
+                                                });
+                                        render_game_rule_row(
+                                            idx,
+                                            rule,
+                                            &view.official_presets,
+                                            &view.saved_presets,
+                                            status.detected_exe.as_deref(),
+                                            is_newly_added,
+                                            view.game_rule_add_gen,
+                                            lang,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            cx,
+                        )),
                 ),
         )
 }
@@ -704,14 +538,15 @@ fn render_active_game_pill(
     detected_game: Option<String>,
     detected_exe: Option<String>,
     detected_preset: Option<String>,
-    s: &'static crate::i18n::Strings,
+    lang: Language,
 ) -> impl IntoElement {
+    let s = lang.strings();
     if let Some(name) = detected_game {
         let detail = match (detected_exe, detected_preset) {
             (Some(exe), Some(preset)) => format!("{exe} • {preset}"),
             (None, Some(preset)) => format!("EQ → {preset}"),
             (Some(exe), None) => exe,
-            (None, None) => "Detected".to_string(),
+            (None, None) => lang.game_detected().to_string(),
         };
         div()
             .px(px(12.0))
@@ -734,7 +569,7 @@ fn render_active_game_pill(
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette::TEXT_PRIMARY))
-                    .child(format!("Active Game: {name}")),
+                    .child(lang.game_active_named(&name)),
             )
             .child(
                 div()
@@ -768,162 +603,263 @@ fn render_active_game_pill(
     }
 }
 
-fn render_running_exe_picker(
-    open: bool,
-    exes: &[String],
-    total_count: usize,
+/// Switches the game list between well-known games and currently running programs.
+fn render_game_source_bar(
+    running: bool,
     loading: bool,
-    scroll_handle: &ScrollHandle,
+    lang: Language,
+    cx: &mut Context<MoondropAppView>,
+) -> impl IntoElement {
+    let s = lang.strings();
+    let options = [
+        (false, "game-source-common", lang.game_source_common()),
+        (true, "toggle-running-exe-picker", s.game_show_running),
+    ]
+    .into_iter()
+    .map(|(show_running, id, label)| SegmentedOption {
+        id: SharedString::from(id),
+        label: SharedString::from(label),
+        disabled: false,
+        on_click: Box::new(cx.listener(move |this, _ev, window, cx| {
+            if this.game_picker_open != show_running {
+                this.toggle_running_exe_picker(window, cx);
+            }
+        })),
+    })
+    .collect();
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(render_sliding_segmented_control(
+            "game-source-seg",
+            Some(usize::from(running)),
+            96.0,
+            true,
+            SegmentedTone::Cyan,
+            options,
+        ))
+        .when(running, |bar| {
+            bar.child(
+                Button::new("rescan-running-exes")
+                    .ghost()
+                    .xsmall()
+                    .loading(loading)
+                    .disabled(loading)
+                    .label(s.game_rescan)
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.refresh_running_exes(window, cx);
+                    })),
+            )
+        })
+}
+
+fn render_common_game_chips(
+    exe_query: &str,
+    cx: &mut Context<MoondropAppView>,
+) -> impl IntoElement {
+    div().w_full().flex().flex_wrap().gap(px(6.0)).children(
+        KNOWN_GAME_CATALOG
+            .iter()
+            .enumerate()
+            .map(|(c_idx, (exe, title))| {
+                let is_filled = normalize_exe_name(exe_query) == *exe;
+                let exe_str = (*exe).to_string();
+                let title_str = (*title).to_string();
+                let icon = game_icon_for_exe(exe);
+
+                div()
+                    .id(SharedString::from(format!("quick-fill-game-{c_idx}")))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(if is_filled {
+                        rgba(palette::ACCENT_SOFT)
+                    } else {
+                        rgb(palette::BG_PANEL)
+                    })
+                    .border_1()
+                    .border_color(if is_filled {
+                        rgb(palette::ACCENT)
+                    } else {
+                        rgb(palette::BORDER_PANEL)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(palette::BG_HOVER))
+                            .border_color(rgb(palette::ACCENT))
+                    })
+                    .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when_some(icon, |chip, img_arc| {
+                        chip.child(render_game_icon(img_arc, 16.0, 4.0, 0xffffff22))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if is_filled {
+                                rgb(palette::TEXT_PRIMARY)
+                            } else {
+                                rgb(palette::TEXT_SECONDARY)
+                            })
+                            .child(*title),
+                    )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.quick_fill_game(&exe_str, &title_str, window, cx);
+                    }))
+            }),
+    )
+}
+
+fn render_running_exe_chips(
+    exes: &[String],
+    loading: bool,
     s: &'static crate::i18n::Strings,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
-    let target = if open { 1.0_f32 } else { 0.0_f32 };
-    let run_offset_y: f32 = scroll_handle.offset().y.into();
-    let run_max_y: f32 = scroll_handle.max_offset().y.into();
-    let inner = div()
+    div()
         .w_full()
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(rgb(palette::BG_PANEL))
-        .border_1()
-        .border_color(rgb(palette::BORDER_PANEL))
         .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette::TEXT_SECONDARY))
-                        .child(if loading {
-                            s.game_scanning_procs.to_string()
-                        } else {
-                            format!("{} ({} / {total_count})", s.game_show_running, exes.len())
-                        }),
+        .flex_wrap()
+        .gap(px(6.0))
+        .when(loading && exes.is_empty(), |el| {
+            const CHIP_WIDTHS: [f32; 8] = [74.0, 102.0, 86.0, 118.0, 68.0, 96.0, 82.0, 108.0];
+            el.children(CHIP_WIDTHS.into_iter().enumerate().map(|(idx, w)| {
+                div().w(px(w)).h(px(24.0)).rounded(px(6.0)).with_animation(
+                    ("running-exe-skel", idx),
+                    motion::skeleton_animation(),
+                    move |chip, phase| chip.bg(motion::skeleton_shimmer_bg(phase, idx)),
                 )
-                .child(
-                    Button::new("rescan-running-exes")
-                        .ghost()
-                        .xsmall()
-                        .disabled(loading)
-                        .label(s.game_rescan)
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.refresh_running_exes(window, cx);
-                        })),
-                ),
-        )
-        .child(
+            }))
+        })
+        .when(exes.is_empty() && !loading, |el| {
+            el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette::TEXT_MUTED))
+                    .child(s.game_no_procs),
+            )
+        })
+        .children(exes.iter().enumerate().map(|(idx, exe)| {
+            let exe_click = exe.clone();
             div()
-                .relative()
-                .w_full()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id("running-exes-scroll")
-                        .w_full()
-                        .max_h(px(136.0))
-                        .overflow_y_scroll()
-                        .track_scroll(scroll_handle)
-                        .lock_scroll_axis()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .on_scroll(cx.listener(|this, event, window, cx| {
-                                    this.handle_scroll_wheel_for(
-                                        ScrollTarget::RunningExes,
-                                        event,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .when(loading && exes.is_empty(), |el| {
-                                    const CHIP_WIDTHS: [f32; 8] =
-                                        [74.0, 102.0, 86.0, 118.0, 68.0, 96.0, 82.0, 108.0];
-                                    el.children(CHIP_WIDTHS.into_iter().enumerate().map(
-                                        |(idx, w)| {
-                                            div()
-                                                .w(px(w))
-                                                .h(px(24.0))
-                                                .rounded(px(6.0))
-                                                .with_animation(
-                                                    ("running-exe-skel", idx),
-                                                    motion::skeleton_animation(),
-                                                    move |chip, phase| {
-                                                        chip.bg(motion::skeleton_shimmer_bg(
-                                                            phase, idx,
-                                                        ))
-                                                    },
-                                                )
-                                        },
-                                    ))
-                                })
-                                .when(exes.is_empty() && !loading, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(palette::TEXT_MUTED))
-                                            .child(s.game_no_procs),
-                                    )
-                                })
-                                .children(exes.iter().enumerate().map(|(idx, exe)| {
-                                    let exe_click = exe.clone();
-                                    div()
-                                        .id(SharedString::from(format!("running-exe-chip-{idx}")))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(palette::BG_TILE))
-                                        .border_1()
-                                        .border_color(rgb(palette::BORDER))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(palette::TEXT_PRIMARY))
-                                        .hover(|s| {
-                                            s.bg(rgba(palette::ACCENT_SOFT))
-                                                .border_color(rgb(palette::ACCENT))
-                                                .text_color(rgb(palette::ACCENT))
-                                        })
-                                        .active(|s| s.bg(rgb(palette::BG_PANEL)))
-                                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                                            this.select_running_exe(&exe_click, window, cx);
-                                        }))
-                                        .child(exe.clone())
-                                })),
-                        ),
-                )
-                .child(render_scroll_edge_feathers(
-                    run_offset_y,
-                    run_max_y,
-                    palette::BG_PANEL,
-                    palette::BG_APP,
-                    true,
-                ))
-                .vertical_scrollbar(scroll_handle),
-        );
+                .id(SharedString::from(format!("running-exe-chip-{idx}")))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(rgb(palette::BG_TILE))
+                .border_1()
+                .border_color(rgb(palette::BORDER))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(rgb(palette::TEXT_PRIMARY))
+                .hover(|s| {
+                    s.bg(rgba(palette::ACCENT_SOFT))
+                        .border_color(rgb(palette::ACCENT))
+                        .text_color(rgb(palette::ACCENT))
+                })
+                .active(|s| s.bg(rgb(palette::BG_PANEL)))
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.select_running_exe(&exe_click, window, cx);
+                }))
+                .child(exe.clone())
+        }))
+}
 
-    div().w_full().overflow_hidden().with_spring(
-        "running-exe-picker-expander",
-        SpringAnimation::new(motion::SPRING_SIDEBAR).to(target),
-        move |outer, progress| {
-            let (max_h_px, mt_px, content_opacity) = motion::expander_metrics(progress, 196.0, 4.0);
-            if max_h_px <= 0.5 {
-                outer.h(px(0.0)).mt(px(0.0))
-            } else {
-                outer
-                    .max_h(px(max_h_px))
-                    .mt(px(mt_px))
-                    .child(inner.opacity(content_opacity))
+/// The EQ picked in [`render_eq_dropdown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EqChoice {
+    Hardware(u8),
+    /// Id of an official or saved preset.
+    Saved(String),
+}
+
+impl EqChoice {
+    /// Splits into the `(hardware preset, saved preset id)` pair the rule forms store.
+    pub(crate) fn into_selection(self) -> (Option<u8>, Option<String>) {
+        match self {
+            Self::Hardware(index) => (Some(index), None),
+            Self::Saved(id) => (None, Some(id)),
+        }
+    }
+}
+
+/// Dropdown listing every EQ a game can be assigned: built-in modes, then official and saved.
+pub(crate) fn render_eq_dropdown(
+    id: &'static str,
+    lang: Language,
+    selected_hw: Option<u8>,
+    selected_saved: Option<String>,
+    official_presets: &[SavedPreset],
+    saved_presets: &[SavedPreset],
+    on_select: impl Fn(EqChoice, &mut App) + 'static,
+) -> impl IntoElement {
+    let titles = |presets: &[SavedPreset]| -> Vec<(String, String)> {
+        presets
+            .iter()
+            .map(|p| (p.id.clone(), compact_preset_title(&p.title)))
+            .collect()
+    };
+    let groups = [
+        (lang.presets_section_official(), titles(official_presets)),
+        (lang.presets_section_saved(), titles(saved_presets)),
+    ];
+    let label = match (&selected_saved, selected_hw) {
+        (Some(saved_id), _) => groups
+            .iter()
+            .flat_map(|(_, presets)| presets)
+            .find(|(preset_id, _)| preset_id == saved_id)
+            .map(|(_, title)| format!("★ {title}"))
+            .unwrap_or_else(|| lang.game_choose_eq().to_string()),
+        (None, Some(index)) => lang.preset_short_name(index).to_string(),
+        (None, None) => lang.game_choose_eq().to_string(),
+    };
+    let on_select = Rc::new(on_select);
+
+    Button::new(id)
+        .secondary()
+        .small()
+        .w_full()
+        .label(label)
+        .dropdown_caret(true)
+        // Opens upward: the button sits at the bottom of its form.
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _window, _cx| {
+            let item = |label: String, checked: bool, choice: EqChoice| {
+                let on_select = on_select.clone();
+                PopupMenuItem::new(label)
+                    .checked(checked)
+                    .on_click(move |_ev, _window, cx| on_select(choice.clone(), cx))
+            };
+            let mut menu = menu
+                .scrollable(true)
+                .max_h(px(320.0))
+                .label(lang.strings().hardware_modes);
+            for index in GAME_MODE_PRESET_ORDER {
+                menu = menu.item(item(
+                    lang.preset_short_name(index).to_string(),
+                    selected_saved.is_none() && selected_hw == Some(index),
+                    EqChoice::Hardware(index),
+                ));
             }
-        },
-    )
+            for (group, presets) in &groups {
+                if presets.is_empty() {
+                    continue;
+                }
+                menu = menu.separator().label(*group);
+                for (preset_id, title) in presets {
+                    menu = menu.item(item(
+                        title.clone(),
+                        selected_saved.as_ref() == Some(preset_id),
+                        EqChoice::Saved(preset_id.clone()),
+                    ));
+                }
+            }
+            menu
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -935,9 +871,10 @@ fn render_game_rule_row(
     active_detected_exe: Option<&str>,
     is_newly_added: bool,
     add_gen: u64,
-    s: &'static crate::i18n::Strings,
+    lang: Language,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
+    let s = lang.strings();
     let is_detected = active_detected_exe
         .map(|d| d.eq_ignore_ascii_case(&rule.exe_name))
         .unwrap_or(false);
@@ -948,7 +885,7 @@ fn render_game_rule_row(
     };
     let accent_soft = (accent << 8) | 0x22;
     let accent_border = (accent << 8) | 0x66;
-    let preset_label = rule_target_label(&rule, official_presets, saved_presets);
+    let preset_label = rule_target_label(lang, &rule, official_presets, saved_presets);
     let rule_icon = game_icon_for_rule(
         rule.saved_preset_id.as_deref(),
         &rule.exe_name,
@@ -1040,7 +977,7 @@ fn render_game_rule_row(
                                             .text_size(px(9.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0x0b1220))
-                                            .child("LIVE"),
+                                            .child(lang.game_live_badge()),
                                     )
                                 }),
                         )
@@ -1061,6 +998,9 @@ fn render_game_rule_row(
                 .gap(px(8.0))
                 .child(
                     div()
+                        // Long preset names shorten so the game name stays readable.
+                        .max_w(px(130.0))
+                        .truncate()
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(px(99.0))

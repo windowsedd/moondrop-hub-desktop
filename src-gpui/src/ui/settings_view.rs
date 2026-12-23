@@ -14,8 +14,8 @@ use crate::saved_presets::{DefaultTab, GAME_POLL_INTERVAL_OPTIONS};
 
 use super::presets_view::format_vid_pid;
 use super::{
-    nav_tab_for_default, palette, render_sliding_segmented_control, MoondropAppView,
-    SegmentedOption, SegmentedTone,
+    nav_tab_for_default, page_slot, palette, render_sliding_segmented_control, MoondropAppView,
+    SegmentedOption, SegmentedTone, SettingsSection,
 };
 
 /// Maximum character count allowed in the custom tray icon badge text.
@@ -295,394 +295,444 @@ pub fn render_settings_view(
         })
         .collect();
 
-    div()
-        .w_full()
+    let section = view.settings_section;
+    let section_options = SettingsSection::ALL
+        .into_iter()
+        .map(|target| SegmentedOption {
+            id: SharedString::from(format!("settings-section-{target:?}")),
+            label: SharedString::from(match target {
+                SettingsSection::General => active_lang.settings_section_general(),
+                SettingsSection::Startup => active_lang.settings_section_startup(),
+                SettingsSection::Audio => active_lang.settings_section_audio(),
+                SettingsSection::Backup => active_lang.settings_section_backup(),
+                SettingsSection::TrayIcon => active_lang.settings_section_icon(),
+                SettingsSection::About => active_lang.settings_section_about(),
+            }),
+            disabled: false,
+            on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                this.set_settings_section(target, cx);
+            })),
+        })
+        .collect();
+
+    page_slot()
         .px(px(24.0))
         .py(px(16.0))
-        .flex()
-        .flex_col()
         .gap(px(12.0))
-        // Page Header
+        // Page header + section tabs
         .child(
             div()
-                .text_size(px(19.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette::TEXT_PRIMARY))
-                .child(s.settings_title),
-        )
-        // 1. Language & Appearance Card
-        .child(
-            section_card(
-                s.settings_lang_appearance_title,
-                s.settings_lang_appearance_desc,
-            )
-            .child(setting_row(
-                s.settings_lang_title,
-                s.settings_lang_desc,
-                render_sliding_segmented_control(
-                    "settings-lang-seg",
-                    Some(lang_selected_ix),
-                    74.0,
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette::TEXT_PRIMARY))
+                        .child(s.settings_title),
+                )
+                .child(render_sliding_segmented_control(
+                    "settings-section-seg",
+                    SettingsSection::ALL.iter().position(|&t| t == section),
+                    96.0,
                     false,
                     SegmentedTone::Cyan,
-                    lang_options,
-                ),
-            ))
-            .child(setting_row(
-                s.settings_animations_title,
-                s.settings_animations_desc,
-                Switch::new("settings-animations-switch")
-                    .checked(animations_enabled)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.set_animations_enabled(*checked, cx);
-                    })),
-            ))
-            .child(setting_row(
-                s.settings_sidebar_collapsed_title,
-                s.settings_sidebar_collapsed_desc,
-                Switch::new("settings-sidebar-collapsed-switch")
-                    .checked(sidebar_collapsed)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.set_sidebar_collapsed_pref(*checked, cx);
-                    })),
-            )),
+                    section_options,
+                )),
         )
+        // 1. Language & Appearance Card
+        .when(section == SettingsSection::General, |page| {
+            page.child(
+                section_card(
+                    s.settings_lang_appearance_title,
+                    s.settings_lang_appearance_desc,
+                )
+                .child(setting_row(
+                    s.settings_lang_title,
+                    s.settings_lang_desc,
+                    render_sliding_segmented_control(
+                        "settings-lang-seg",
+                        Some(lang_selected_ix),
+                        74.0,
+                        false,
+                        SegmentedTone::Cyan,
+                        lang_options,
+                    ),
+                ))
+                .child(setting_row(
+                    s.settings_animations_title,
+                    s.settings_animations_desc,
+                    Switch::new("settings-animations-switch")
+                        .checked(animations_enabled)
+                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                            this.set_animations_enabled(*checked, cx);
+                        })),
+                ))
+                .child(setting_row(
+                    s.settings_sidebar_collapsed_title,
+                    s.settings_sidebar_collapsed_desc,
+                    Switch::new("settings-sidebar-collapsed-switch")
+                        .checked(sidebar_collapsed)
+                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                            this.set_sidebar_collapsed_pref(*checked, cx);
+                        })),
+                )),
+            )
+        })
         // 2. Startup & System Tray Card
-        .child(
-            section_card(s.settings_startup_tray_title, s.settings_startup_tray_desc)
-                .child(setting_row(
-                    s.settings_autostart_title,
-                    s.settings_autostart_desc,
-                    Switch::new("settings-autostart-switch")
-                        .checked(autostart)
-                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                            this.set_autostart_enabled(*checked, cx);
-                        })),
-                ))
-                .child(setting_row(
-                    s.settings_lightweight_title,
-                    s.settings_lightweight_desc,
-                    Switch::new("settings-lightweight-switch")
-                        .checked(lightweight)
-                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                            this.set_lightweight_mode(*checked, cx);
-                        })),
-                ))
-                .child(setting_row(
-                    s.settings_default_page_title,
-                    s.settings_default_page_desc,
-                    render_sliding_segmented_control(
-                        "settings-default-tab-seg",
-                        Some(default_tab_selected_ix),
-                        86.0,
-                        false,
-                        SegmentedTone::Cyan,
-                        default_tab_options,
-                    ),
-                )),
-        )
-        // 3. Audio & Auto Game Card
-        .child(
-            section_card(s.settings_audio_game_title, s.settings_audio_game_desc)
-                .child(setting_row(
-                    s.settings_auto_pre_gain_title,
-                    s.settings_auto_pre_gain_desc,
-                    Switch::new("settings-auto-pre-gain-switch")
-                        .checked(auto_pre_gain)
-                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                            this.set_auto_pre_gain_enabled(*checked, cx);
-                        })),
-                ))
-                .child(setting_row(
-                    s.settings_game_interval_title,
-                    s.settings_game_interval_desc,
-                    render_sliding_segmented_control(
-                        "settings-poll-seg",
-                        Some(poll_selected_ix),
-                        48.0,
-                        false,
-                        SegmentedTone::Cyan,
-                        poll_interval_options,
-                    ),
-                ))
-                .child(setting_row(
-                    s.settings_game_toast_title,
-                    s.settings_game_toast_desc,
-                    Switch::new("settings-game-toast-switch")
-                        .checked(game_toast)
-                        .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                            this.set_game_switch_toast_enabled(*checked, cx);
-                        })),
-                )),
-        )
-        // 4. Backup, Data & Maintenance Card
-        .child(
-            section_card(s.settings_backup_title, s.settings_backup_card_desc)
-                .child(setting_row(
-                    s.settings_backup_row_title,
-                    active_lang.format_settings_backup_desc(
-                        view.favorites.len(),
-                        view.saved_presets.len(),
-                        view.game_status.rules.len(),
-                    ),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            Button::new("settings-import-backup")
-                                .secondary()
-                                .small()
-                                .label(s.settings_import_backup)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.import_backup_via_dialog(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("settings-export-backup")
-                                .primary()
-                                .small()
-                                .label(s.settings_export_backup)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.export_backup_via_dialog(window, cx);
-                                })),
+        .when(section == SettingsSection::Startup, |page| {
+            page.child(
+                section_card(s.settings_startup_tray_title, s.settings_startup_tray_desc)
+                    .child(setting_row(
+                        s.settings_autostart_title,
+                        s.settings_autostart_desc,
+                        Switch::new("settings-autostart-switch")
+                            .checked(autostart)
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                this.set_autostart_enabled(*checked, cx);
+                            })),
+                    ))
+                    .child(setting_row(
+                        s.settings_lightweight_title,
+                        s.settings_lightweight_desc,
+                        Switch::new("settings-lightweight-switch")
+                            .checked(lightweight)
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                this.set_lightweight_mode(*checked, cx);
+                            })),
+                    ))
+                    .child(setting_row(
+                        s.settings_default_page_title,
+                        s.settings_default_page_desc,
+                        render_sliding_segmented_control(
+                            "settings-default-tab-seg",
+                            Some(default_tab_selected_ix),
+                            86.0,
+                            false,
+                            SegmentedTone::Cyan,
+                            default_tab_options,
                         ),
-                ))
-                .child(setting_row(
-                    s.settings_config_folder_title,
-                    config_dir_display.clone(),
-                    Button::new("settings-open-config-folder")
-                        .secondary()
-                        .small()
-                        .label(s.settings_open_config_folder)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.open_config_folder(cx);
-                        })),
-                ))
-                .child(setting_row(
-                    s.settings_reset_prefs_title,
-                    s.settings_reset_prefs_desc,
-                    if confirm_reset {
+                    )),
+            )
+        })
+        // 3. Audio & Auto Game Card
+        .when(section == SettingsSection::Audio, |page| {
+            page.child(
+                section_card(s.settings_audio_game_title, s.settings_audio_game_desc)
+                    .child(setting_row(
+                        s.settings_auto_pre_gain_title,
+                        s.settings_auto_pre_gain_desc,
+                        Switch::new("settings-auto-pre-gain-switch")
+                            .checked(auto_pre_gain)
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                this.set_auto_pre_gain_enabled(*checked, cx);
+                            })),
+                    ))
+                    .child(setting_row(
+                        s.settings_game_interval_title,
+                        s.settings_game_interval_desc,
+                        render_sliding_segmented_control(
+                            "settings-poll-seg",
+                            Some(poll_selected_ix),
+                            48.0,
+                            false,
+                            SegmentedTone::Cyan,
+                            poll_interval_options,
+                        ),
+                    ))
+                    .child(setting_row(
+                        s.settings_game_toast_title,
+                        s.settings_game_toast_desc,
+                        Switch::new("settings-game-toast-switch")
+                            .checked(game_toast)
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                this.set_game_switch_toast_enabled(*checked, cx);
+                            })),
+                    )),
+            )
+        })
+        // 4. Backup, Data & Maintenance Card
+        .when(section == SettingsSection::Backup, |page| {
+            page.child(
+                section_card(s.settings_backup_title, s.settings_backup_card_desc)
+                    .child(setting_row(
+                        s.settings_backup_row_title,
+                        active_lang.format_settings_backup_desc(
+                            view.favorites.len(),
+                            view.saved_presets.len(),
+                            view.game_status.rules.len(),
+                        ),
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                Button::new("settings-reset-cancel")
-                                    .ghost()
+                                Button::new("settings-import-backup")
+                                    .secondary()
                                     .small()
-                                    .label(s.settings_cancel_btn)
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.settings_confirm_reset = false;
-                                        cx.notify();
+                                    .label(s.settings_import_backup)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.import_backup_via_dialog(window, cx);
                                     })),
                             )
                             .child(
-                                Button::new("settings-reset-confirm")
-                                    .danger()
+                                Button::new("settings-export-backup")
+                                    .primary()
                                     .small()
-                                    .label(s.settings_confirm_reset_btn)
+                                    .label(s.settings_export_backup)
                                     .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.reset_preferences_to_defaults(window, cx);
+                                        this.export_backup_via_dialog(window, cx);
                                     })),
-                            )
-                            .into_any_element()
-                    } else {
-                        Button::new("settings-reset-defaults")
+                            ),
+                    ))
+                    .child(setting_row(
+                        s.settings_config_folder_title,
+                        config_dir_display.clone(),
+                        Button::new("settings-open-config-folder")
                             .secondary()
                             .small()
-                            .label(s.settings_reset_defaults_btn)
+                            .label(s.settings_open_config_folder)
                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.settings_confirm_reset = true;
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    },
-                )),
-        )
-        // 5. Live Tray Icon Editor Card
-        .child(
-            div()
-                .w_full()
-                .p(px(16.0))
-                .rounded(px(10.0))
-                .bg(rgb(palette::BG_TILE))
-                .border_1()
-                .border_color(rgb(palette::BORDER))
-                .flex()
-                .flex_col()
-                .gap(px(16.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.5))
-                                .child(
-                                    div()
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette::TEXT_PRIMARY))
-                                        .child(s.settings_icon_title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(palette::TEXT_SECONDARY))
-                                        .child(s.settings_icon_desc),
-                                ),
-                        )
-                        .child(
+                                this.open_config_folder(cx);
+                            })),
+                    ))
+                    .child(setting_row(
+                        s.settings_reset_prefs_title,
+                        s.settings_reset_prefs_desc,
+                        if confirm_reset {
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
-                                    Button::new("icon-reset-default")
-                                        .secondary()
+                                    Button::new("settings-reset-cancel")
+                                        .ghost()
                                         .small()
-                                        .label(s.settings_reset_default)
+                                        .label(s.settings_cancel_btn)
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.reset_tray_icon(cx);
+                                            this.settings_confirm_reset = false;
+                                            cx.notify();
                                         })),
                                 )
                                 .child(
-                                    Button::new("icon-apply-tray")
-                                        .primary()
+                                    Button::new("settings-reset-confirm")
+                                        .danger()
                                         .small()
-                                        .label(s.settings_apply_tray)
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.apply_custom_tray_icon(cx);
+                                        .label(s.settings_confirm_reset_btn)
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.reset_preferences_to_defaults(window, cx);
                                         })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap(px(20.0))
-                        .child(render_icon_preview_panel(
-                            preview_img,
-                            s.settings_live_preview,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(300.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(14.0))
-                                .child(
-                                    // Shape sliding segmented control
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                                .child(s.settings_badge_shape),
-                                        )
-                                        .child(render_sliding_segmented_control(
-                                            "settings-icon-shape-seg",
-                                            Some(shape_selected_ix),
-                                            76.0,
-                                            false,
-                                            SegmentedTone::Cyan,
-                                            shape_options,
-                                        )),
                                 )
-                                .child(
-                                    // Glyph sliding segmented control
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                                .child(s.settings_fg_glyph),
-                                        )
-                                        .child(render_sliding_segmented_control(
-                                            "settings-icon-glyph-seg",
-                                            Some(glyph_selected_ix),
-                                            60.0,
-                                            false,
-                                            SegmentedTone::Cyan,
-                                            glyph_options,
-                                        )),
-                                )
-                                .child(
-                                    // Badge Text input
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(palette::TEXT_SECONDARY))
-                                                        .child(s.settings_badge_text),
-                                                )
-                                                .when(!is_text_glyph, |el| {
-                                                    el.child(
+                                .into_any_element()
+                        } else {
+                            Button::new("settings-reset-defaults")
+                                .secondary()
+                                .small()
+                                .label(s.settings_reset_defaults_btn)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.settings_confirm_reset = true;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        },
+                    )),
+            )
+        })
+        // 5. Live Tray Icon Editor Card
+        .when(section == SettingsSection::TrayIcon, |page| {
+            page.child(
+                div()
+                    .w_full()
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(palette::BG_TILE))
+                    .border_1()
+                    .border_color(rgb(palette::BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette::TEXT_PRIMARY))
+                                            .child(s.settings_icon_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(palette::TEXT_SECONDARY))
+                                            .child(s.settings_icon_desc),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Button::new("icon-reset-default")
+                                            .secondary()
+                                            .small()
+                                            .label(s.settings_reset_default)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.reset_tray_icon(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("icon-apply-tray")
+                                            .primary()
+                                            .small()
+                                            .label(s.settings_apply_tray)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.apply_custom_tray_icon(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap(px(20.0))
+                            .child(render_icon_preview_panel(
+                                preview_img,
+                                s.settings_live_preview,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(300.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(
+                                        // Shape sliding segmented control
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette::TEXT_SECONDARY))
+                                                    .child(s.settings_badge_shape),
+                                            )
+                                            .child(render_sliding_segmented_control(
+                                                "settings-icon-shape-seg",
+                                                Some(shape_selected_ix),
+                                                76.0,
+                                                false,
+                                                SegmentedTone::Cyan,
+                                                shape_options,
+                                            )),
+                                    )
+                                    .child(
+                                        // Glyph sliding segmented control
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette::TEXT_SECONDARY))
+                                                    .child(s.settings_fg_glyph),
+                                            )
+                                            .child(render_sliding_segmented_control(
+                                                "settings-icon-glyph-seg",
+                                                Some(glyph_selected_ix),
+                                                60.0,
+                                                false,
+                                                SegmentedTone::Cyan,
+                                                glyph_options,
+                                            )),
+                                    )
+                                    .child(
+                                        // Badge Text input
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
                                                         div()
-                                                            .text_size(px(10.5))
-                                                            .text_color(rgb(palette::TEXT_MUTED))
-                                                            .child(s.settings_badge_text_hint),
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(
+                                                                palette::TEXT_SECONDARY,
+                                                            ))
+                                                            .child(s.settings_badge_text),
                                                     )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(160.0))
-                                                .child(Input::new(&view.icon_badge_input).small()),
-                                        ),
-                                )
-                                .child(
-                                    // Accent color swatches
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette::TEXT_SECONDARY))
-                                                .child(s.settings_accent_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .children(
-                                                    ACCENT_SWATCHES.into_iter().enumerate().map(
-                                                        |(idx, (_name, color_rgb, hex))| {
-                                                            let selected =
-                                                                spec.color_rgb == color_rgb;
+                                                    .when(!is_text_glyph, |el| {
+                                                        el.child(
                                                             div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(
+                                                                    palette::TEXT_MUTED,
+                                                                ))
+                                                                .child(s.settings_badge_text_hint),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div().w(px(160.0)).child(
+                                                    Input::new(&view.icon_badge_input).small(),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        // Accent color swatches
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette::TEXT_SECONDARY))
+                                                    .child(s.settings_accent_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .children(
+                                                        ACCENT_SWATCHES
+                                                            .into_iter()
+                                                            .enumerate()
+                                                            .map(
+                                                                |(idx, (_name, color_rgb, hex))| {
+                                                                    let selected =
+                                                                        spec.color_rgb == color_rgb;
+                                                                    div()
                                                             .id(SharedString::from(format!(
                                                                 "icon-swatch-{idx}"
                                                             )))
@@ -704,32 +754,35 @@ pub fn render_settings_view(
                                                                     );
                                                                 },
                                                             ))
-                                                        },
+                                                                },
+                                                            ),
                                                     ),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                ),
-        )
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+        })
         // 6. Device & About Card
-        .child(
-            section_card(s.settings_about_title, s.settings_about_desc).child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(about_meta_row(
-                        s.about_app_version,
-                        format!("MOONDROP Hub Desktop v{}", env!("CARGO_PKG_VERSION")),
-                    ))
-                    .child(about_meta_row(s.about_engine, "Rust + GPUI Kit 1.0"))
-                    .child(about_meta_row(s.about_device_firmware, device_fw_value))
-                    .child(about_meta_row(s.about_usb_id, usb_id_value))
-                    .child(about_meta_row(s.about_config_path, config_dir_display)),
-            ),
-        )
+        .when(section == SettingsSection::About, |page| {
+            page.child(
+                section_card(s.settings_about_title, s.settings_about_desc).child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(about_meta_row(
+                            s.about_app_version,
+                            format!("MOONDROP Hub Desktop v{}", env!("CARGO_PKG_VERSION")),
+                        ))
+                        .child(about_meta_row(s.about_engine, "Rust + GPUI Kit 1.0"))
+                        .child(about_meta_row(s.about_device_firmware, device_fw_value))
+                        .child(about_meta_row(s.about_usb_id, usb_id_value))
+                        .child(about_meta_row(s.about_config_path, config_dir_display)),
+                ),
+            )
+        })
 }
 
 /// Renders the live 64×64 RGBA buffer directly onto a GPUI canvas using scanline RLE quads

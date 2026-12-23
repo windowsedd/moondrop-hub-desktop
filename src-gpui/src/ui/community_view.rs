@@ -11,8 +11,8 @@ use crate::community::{CommunityPresetItem, CommunitySort, CommunitySource};
 
 use super::game_icons::{game_icon_for_preset, render_game_icon};
 use super::{
-    motion, palette, render_sliding_segmented_control, MoondropAppView, SegmentedOption,
-    SegmentedTone,
+    motion, page_slot, palette, render_list_box, render_sliding_segmented_control, MoondropAppView,
+    ScrollTarget, SegmentedOption, SegmentedTone,
 };
 
 pub const COMMUNITY_PAGE_SIZE: u32 = 12;
@@ -49,18 +49,16 @@ pub fn render_community_view(
     let current_page = page.page_index.max(1);
     let max_pages = total_pages(page.total, COMMUNITY_PAGE_SIZE);
 
-    div()
-        .w_full()
+    page_slot()
         .px(px(24.0))
-        .py(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
+        .py(px(16.0))
+        .gap(px(12.0))
         // Header & Search / Filter toolbar
         .child(
             div()
                 .w_full()
-                .p(px(16.0))
+                .px(px(16.0))
+                .py(px(12.0))
                 .rounded(px(10.0))
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
@@ -200,7 +198,7 @@ pub fn render_community_view(
                                 .child(render_sliding_segmented_control(
                                     "community-src-seg",
                                     Some(src_selected_ix),
-                                    128.0,
+                                    100.0,
                                     false,
                                     SegmentedTone::Cyan,
                                     src_options,
@@ -235,7 +233,7 @@ pub fn render_community_view(
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .w(px(210.0))
+                                        .w(px(180.0))
                                         .child(Input::new(&view.community_search_input).small()),
                                 )
                                 .child(
@@ -269,7 +267,7 @@ pub fn render_community_view(
                         div()
                             .text_size(px(12.5))
                             .text_color(rgb(palette::DANGER))
-                            .child(format!("Could not load community configs: {err}")),
+                            .child(view.language.msg_community_fetch_failed(&err)),
                     )
                     .child(
                         Button::new("community-retry")
@@ -283,19 +281,27 @@ pub fn render_community_view(
                     ),
             )
         })
-        // Results list
-        .child(render_preset_cards(
-            &page.items,
-            source,
-            &view.saved_presets,
-            &view.favorites,
-            loading,
-            busy,
-            connected,
-            view.community_page_gen,
-            view.community_applying_uuid.as_deref(),
-            view.community_saving_uuid.as_deref(),
-            s,
+        // Results list: the only part of the page that scrolls
+        .child(render_list_box(
+            "community-list",
+            ScrollTarget::PageList,
+            &view.page_list_scroll_handle,
+            palette::BG_PANEL,
+            palette::BG_APP,
+            render_preset_cards(
+                &page.items,
+                source,
+                &view.saved_presets,
+                &view.favorites,
+                loading,
+                busy,
+                connected,
+                view.community_page_gen,
+                view.community_applying_uuid.as_deref(),
+                view.community_saving_uuid.as_deref(),
+                view.language,
+                cx,
+            ),
             cx,
         ))
         // Pagination bar
@@ -356,9 +362,10 @@ fn render_preset_cards(
     page_gen: u64,
     applying_uuid: Option<&str>,
     saving_uuid: Option<&str>,
-    s: &'static crate::i18n::Strings,
+    lang: crate::i18n::Language,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
+    let s = lang.strings();
     if loading {
         return render_community_skeleton_cards().into_any_element();
     }
@@ -462,14 +469,14 @@ fn render_preset_cards(
                                             .text_size(px(9.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette::WARNING))
-                                            .child("FEATURED"),
+                                            .child(lang.community_featured()),
                                     )
                                 })
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(rgb(palette::TEXT_MUTED))
-                                        .child(format!("by {}", item.author)),
+                                        .child(lang.community_by_author(&item.author)),
                                 ),
                         )
                         .child(

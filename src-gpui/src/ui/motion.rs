@@ -37,12 +37,6 @@ pub const SLIDE_PANEL_PX: f32 = 6.0;
 /// Subtle micro-slide distance (px) for top summary stat card value updates.
 pub const SLIDE_STAT_PX: f32 = 4.0;
 
-/// Scroll distance (px) past which the floating Back-to-Top pill appears on long pages.
-pub const BACK_TO_TOP_THRESHOLD_PX: f32 = 260.0;
-
-/// Subtle micro-lift distance (px) for the floating Back-to-Top pill entrance.
-pub const SLIDE_BACK_TO_TOP_PX: f32 = 4.0;
-
 /// Scroll distance (px) over which top/bottom soft edge feather masks ramp `0.0 -> 1.0`.
 pub const SCROLL_EDGE_FEATHER_RAMP_PX: f32 = 28.0;
 
@@ -440,15 +434,6 @@ pub fn scroll_edge_shadow_alphas(offset_y: f32, max_y: f32) -> (f32, f32) {
     let top_alpha = ((-clamped_offset) / SCROLL_EDGE_FEATHER_RAMP_PX).clamp(0.0, 1.0);
     let bottom_alpha = ((max_y + clamped_offset) / SCROLL_EDGE_FEATHER_RAMP_PX).clamp(0.0, 1.0);
     (top_alpha, bottom_alpha)
-}
-
-/// Returns `true` when the floating Back-to-Top pill should be visible (`-offset_y > 260px`
-/// on a genuinely scrollable page).
-pub fn should_show_back_to_top(offset_y: f32, max_y: f32) -> bool {
-    offset_y.is_finite()
-        && max_y.is_finite()
-        && max_y > 0.5
-        && (-offset_y) > BACK_TO_TOP_THRESHOLD_PX
 }
 
 /// Critically-damped exponential smooth-scroll controller for discrete Windows mouse-wheel ticks
@@ -993,13 +978,6 @@ mod tests {
         assert_eq!(scroll_edge_shadow_alphas(f32::NAN, 500.0), (0.0, 0.0));
         assert_eq!(scroll_edge_shadow_alphas(-100.0, f32::NAN), (0.0, 0.0));
         assert_eq!(scroll_edge_shadow_alphas(f32::INFINITY, 500.0), (0.0, 0.0));
-
-        // Back-to-Top threshold checks
-        assert!(!should_show_back_to_top(0.0, 600.0));
-        assert!(!should_show_back_to_top(-260.0, 600.0));
-        assert!(should_show_back_to_top(-261.0, 600.0));
-        assert!(!should_show_back_to_top(-300.0, 0.0));
-        assert!(!should_show_back_to_top(f32::NAN, 600.0));
     }
 
     #[test]

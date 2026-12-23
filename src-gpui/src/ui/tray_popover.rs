@@ -1,10 +1,8 @@
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use gpui_kit::base::{InteractiveElementExt as _, ScrollBounce};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -25,13 +23,16 @@ use crate::saved_presets::{
     compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key,
     preset_badge_and_accent, SavedPreset,
 };
-use crate::state::{preset_short_name, AppBackend, PRESETS};
+use crate::state::{AppBackend, PRESETS};
 
 use super::game_icons::{game_icon_for_preset, game_icon_for_rule, render_game_icon};
-use super::game_mode_view::{derive_display_name, filter_running_exes, GAME_MODE_PRESET_ORDER};
+use super::game_mode_view::{derive_display_name, filter_running_exes, render_eq_dropdown};
 use super::presets_view::{clamp_global_gain_db, format_db, format_vid_pid, QUICK_GAIN_PRESETS_DB};
 use super::settings_view::{paint_rgba_preview, sanitize_badge_text, ACCENT_SWATCHES};
-use super::{apply_dark_theme, motion, render_scroll_edge_feathers};
+use super::{
+    apply_dark_theme, list_box, motion, render_sliding_segmented_control, SegmentedOption,
+    SegmentedTone,
+};
 
 pub const POPOVER_WIDTH: f32 = 340.0;
 pub const POPOVER_HEIGHT: f32 = 520.0;
@@ -59,6 +60,19 @@ pub enum TrayTab {
     AutoGame,
     Gain,
     Icon,
+}
+
+/// Section inside the popover's Presets tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraySection {
+    Pinned,
+    Modes,
+    Games,
+    Saved,
+}
+
+impl TraySection {
+    pub const ALL: [Self; 4] = [Self::Pinned, Self::Modes, Self::Games, Self::Saved];
 }
 
 impl TrayTab {
@@ -233,6 +247,7 @@ pub struct TrayPopoverView {
     tray_icon_tx: Option<Sender<RgbaImage>>,
     opens_upward: bool,
     active_tab: TrayTab,
+    section: TraySection,
     tab_gen: u64,
     device_status: DeviceStatusDto,
     game_status: GameModeStatusDto,
@@ -253,8 +268,10 @@ pub struct TrayPopoverView {
     exe_input: Entity<InputState>,
     new_rule_preset: Option<u8>,
     new_rule_saved_preset_id: Option<String>,
-    picker_open: bool,
-    picker_gen: u64,
+    /// `true` while the rules card asks the user to confirm "Clear All".
+    confirm_clear_rules: bool,
+    /// The Auto Game tab shows the "Add game" form instead of the rules list.
+    adding_rule: bool,
     picker_loading: bool,
     running_exes: Vec<String>,
     // Icon tab state
@@ -283,6 +300,7 @@ impl TrayPopoverView {
             apply_dark_theme(cx);
         }
 
+        let lang = backend.language();
         let game_status = backend
             .game_mode_status()
             .unwrap_or_else(|_| fallback_game_status());
@@ -303,7 +321,8 @@ impl TrayPopoverView {
                 .step(0.5)
                 .default_value(0.0)
         });
-        let exe_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. cs2.exe"));
+        let exe_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(lang.strings().game_exe_placeholder));
         let icon_badge_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("MD")
@@ -370,6 +389,11 @@ impl TrayPopoverView {
             tray_icon_tx,
             opens_upward,
             active_tab: TrayTab::Presets,
+            section: if favorites.is_empty() {
+                TraySection::Modes
+            } else {
+                TraySection::Pinned
+            },
             tab_gen: 0,
             device_status: DeviceStatusDto::disconnected(),
             game_status,
@@ -388,8 +412,8 @@ impl TrayPopoverView {
             exe_input,
             new_rule_preset: None,
             new_rule_saved_preset_id: None,
-            picker_open: false,
-            picker_gen: 0,
+            confirm_clear_rules: false,
+            adding_rule: false,
             picker_loading: false,
             running_exes: Vec::new(),
             icon_spec,
@@ -416,9 +440,9 @@ impl TrayPopoverView {
     fn switch_tab(&mut self, tab: TrayTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
             self.active_tab = tab;
+            self.confirm_clear_rules = false;
             self.tab_gen = self.tab_gen.wrapping_add(1);
-            self.tab_scroll_handle.set_offset(point(px(0.0), px(0.0)));
-            self.tab_smooth_scroll.reset();
+            self.reset_list_scroll();
             cx.notify();
         }
     }
@@ -517,7 +541,8 @@ impl TrayPopoverView {
                         view.sync_gain_slider(gain, window, cx);
                     }
                     Err(err) => {
-                        view.set_hint(format!("Error: {err}"), true, cx);
+                        let lang = view.backend.language();
+                        view.set_hint(lang.msg_status_error(&lang.describe_error(&err)), true, cx);
                     }
                 }
                 cx.notify();
@@ -551,8 +576,12 @@ impl TrayPopoverView {
                         view.sync_gain_slider(gain, window, cx);
                         view.last_applied_key = Some(hardware_favorite_key(preset_index));
                         view.apply_confirm_gen = view.apply_confirm_gen.wrapping_add(1);
+                        let lang = view.backend.language();
                         view.set_hint(
-                            format!("✓ Applied {}", preset_short_name(preset_index)),
+                            format!(
+                                "✓ {}",
+                                lang.msg_preset_saved(lang.preset_short_name(preset_index))
+                            ),
                             false,
                             cx,
                         );
@@ -560,7 +589,8 @@ impl TrayPopoverView {
                     }
                     Err(err) => {
                         view.device_status.active_eq_index = prev_eq;
-                        view.set_hint(format!("Failed: {err}"), true, cx);
+                        let lang = view.backend.language();
+                        view.set_hint(lang.msg_preset_failed(&lang.describe_error(&err)), true, cx);
                     }
                 }
                 cx.notify();
@@ -604,13 +634,19 @@ impl TrayPopoverView {
                         view.active_saved_preset_id = view.backend.active_saved_preset_id();
                         view.last_applied_key = Some(id_confirm);
                         view.apply_confirm_gen = view.apply_confirm_gen.wrapping_add(1);
-                        view.set_hint(format!("✓ Active: {title}"), false, cx);
+                        let lang = view.backend.language();
+                        view.set_hint(
+                            format!("✓ {}", lang.msg_saved_preset_active(&title)),
+                            false,
+                            cx,
+                        );
                         emit_state_changed(&view.action_tx);
                     }
                     Err(err) => {
                         view.device_status.active_eq_index = prev_eq;
                         view.active_saved_preset_id = prev_saved;
-                        view.set_hint(format!("Failed: {err}"), true, cx);
+                        let lang = view.backend.language();
+                        view.set_hint(lang.msg_preset_failed(&lang.describe_error(&err)), true, cx);
                     }
                 }
                 cx.notify();
@@ -648,7 +684,8 @@ impl TrayPopoverView {
                     Err(err) => {
                         let fallback = view.device_status.global_gain_db;
                         view.sync_gain_slider(fallback, window, cx);
-                        view.set_hint(format!("Gain failed: {err}"), true, cx);
+                        let lang = view.backend.language();
+                        view.set_hint(lang.msg_gain_failed(&lang.describe_error(&err)), true, cx);
                     }
                 }
                 cx.notify();
@@ -658,48 +695,59 @@ impl TrayPopoverView {
     }
 
     fn toggle_game_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let lang = self.backend.language();
         match self.backend.set_game_mode_enabled(enabled) {
             Ok(status) => {
                 self.game_status = status;
                 self.set_hint(
                     if enabled {
-                        "✓ Auto Game Mode: On"
+                        lang.msg_game_mode_on()
                     } else {
-                        "Auto Game Mode: Paused"
+                        lang.msg_game_mode_off()
                     },
                     false,
                     cx,
                 );
                 emit_state_changed(&self.action_tx);
             }
-            Err(err) => self.set_hint(format!("Game mode error: {err}"), true, cx),
+            Err(err) => self.set_hint(
+                lang.msg_game_mode_error(&lang.describe_error(&err)),
+                true,
+                cx,
+            ),
         }
     }
 
     fn toggle_revert_on_exit(&mut self, revert: bool, cx: &mut Context<Self>) {
+        let lang = self.backend.language();
         match self.backend.set_game_mode_revert_on_exit(revert) {
             Ok(status) => {
                 self.game_status = status;
                 self.set_hint(
                     if revert {
-                        "✓ Revert on game exit: On"
+                        lang.msg_revert_on()
                     } else {
-                        "Revert on game exit: Off"
+                        lang.msg_revert_off()
                     },
                     false,
                     cx,
                 );
                 emit_state_changed(&self.action_tx);
             }
-            Err(err) => self.set_hint(format!("Game mode error: {err}"), true, cx),
+            Err(err) => self.set_hint(
+                lang.msg_game_mode_error(&lang.describe_error(&err)),
+                true,
+                cx,
+            ),
         }
     }
 
     fn add_game_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.backend.language();
         let raw_exe = self.exe_input.read(cx).value().to_string();
         let norm = normalize_exe_name(&raw_exe);
         if norm.is_empty() {
-            self.set_hint("Enter an executable (e.g. cs2.exe)", true, cx);
+            self.set_hint(lang.msg_enter_exe_first(), true, cx);
             return;
         }
         let saved_id = self.new_rule_saved_preset_id.clone();
@@ -708,10 +756,15 @@ impl TrayPopoverView {
         } else if let Some(idx) = self.new_rule_preset {
             idx
         } else {
-            self.set_hint("Pick an EQ preset first", true, cx);
+            self.set_hint(lang.msg_choose_eq_first(), true, cx);
             return;
         };
         let title = derive_display_name(&norm, "");
+        let target = saved_id
+            .as_deref()
+            .and_then(|id| self.saved_preset_title(id))
+            .unwrap_or(lang.preset_short_name(preset_idx))
+            .to_string();
         match self
             .backend
             .upsert_game_rule_with_saved(&norm, &title, preset_idx, saved_id, true)
@@ -722,11 +775,16 @@ impl TrayPopoverView {
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
                 self.new_rule_preset = None;
                 self.new_rule_saved_preset_id = None;
-                self.picker_open = false;
-                self.set_hint(format!("Assigned {norm}"), false, cx);
+                self.adding_rule = false;
+                self.reset_list_scroll();
+                self.set_hint(lang.msg_rule_assigned(&title, &norm, &target), false, cx);
                 emit_state_changed(&self.action_tx);
             }
-            Err(err) => self.set_hint(format!("Add rule failed: {err}"), true, cx),
+            Err(err) => self.set_hint(
+                lang.msg_rule_save_failed(&lang.describe_error(&err)),
+                true,
+                cx,
+            ),
         }
     }
 
@@ -761,20 +819,40 @@ impl TrayPopoverView {
     }
 
     fn reset_rules(&mut self, cx: &mut Context<Self>) {
+        self.confirm_clear_rules = false;
         if let Ok(status) = self.backend.reset_game_rules() {
             self.game_status = status;
-            self.set_hint("Cleared all game rules", false, cx);
+            self.set_hint(self.backend.language().msg_rules_cleared(), false, cx);
             emit_state_changed(&self.action_tx);
         }
     }
 
-    fn toggle_running_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_open = !self.picker_open;
-        if !self.picker_open {
+    fn set_section(&mut self, section: TraySection, cx: &mut Context<Self>) {
+        if self.section != section {
+            self.section = section;
+            self.reset_list_scroll();
+            cx.notify();
+        }
+    }
+
+    fn reset_list_scroll(&mut self) {
+        self.tab_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.tab_smooth_scroll.reset();
+    }
+
+    /// Switches the Auto Game tab between its rules and the "Add game" form, which lists the
+    /// programs running right now.
+    fn set_adding_rule(&mut self, adding: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adding_rule == adding {
+            return;
+        }
+        self.adding_rule = adding;
+        self.confirm_clear_rules = false;
+        self.reset_list_scroll();
+        if !adding {
             cx.notify();
             return;
         }
-        self.picker_gen = self.picker_gen.wrapping_add(1);
         if self.picker_loading {
             cx.notify();
             return;
@@ -805,9 +883,10 @@ impl TrayPopoverView {
                 if let Some(tx) = &self.tray_icon_tx {
                     let _ = tx.send(img);
                 }
-                self.set_hint("Tray icon updated", false, cx);
+                let msg = self.backend.language().strings().toast_icon_applied;
+                self.set_hint(msg, false, cx);
             }
-            Err(err) => self.set_hint(format!("Icon error: {err}"), true, cx),
+            Err(err) => self.set_hint(self.backend.language().msg_icon_failed(&err), true, cx),
         }
     }
 
@@ -818,9 +897,10 @@ impl TrayPopoverView {
                 if let Some(tx) = &self.tray_icon_tx {
                     let _ = tx.send(default_img);
                 }
-                self.set_hint("Restored default icon", false, cx);
+                let msg = self.backend.language().strings().toast_icon_reset;
+                self.set_hint(msg, false, cx);
             }
-            Err(err) => self.set_hint(format!("Icon reset failed: {err}"), true, cx),
+            Err(err) => self.set_hint(self.backend.language().msg_icon_failed(&err), true, cx),
         }
     }
 
@@ -869,32 +949,58 @@ impl TrayPopoverView {
     }
 
     fn render_presets_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.backend.language();
+        let s = lang.strings();
         let connected = self.device_status.connected;
         let active_eq = self.device_status.active_eq_index;
         let busy = self.busy;
         let active_saved = self.active_saved_preset_id.as_deref();
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .when(!self.favorites.is_empty(), |col| {
-                col.child(
-                    div()
-                        .pt(px(2.0))
-                        .pb(px(3.0))
-                        .px(px(10.0))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xf59e0b))
-                        .child(format!("★ FAVOURITES ({})", self.favorites.len())),
+        let section = self.section;
+        let section_options = TraySection::ALL
+            .into_iter()
+            .map(|target| SegmentedOption {
+                id: SharedString::from(format!("tray-section-{target:?}")),
+                label: SharedString::from(match target {
+                    TraySection::Pinned => lang.tray_section_pinned(),
+                    TraySection::Modes => lang.tray_section_modes(),
+                    TraySection::Games => lang.tray_section_games(),
+                    TraySection::Saved => lang.presets_section_saved(),
+                }),
+                disabled: false,
+                on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                    this.set_section(target, cx);
+                })),
+            })
+            .collect();
+        let empty_note = |text: &'static str| {
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(24.0))
+                .text_center()
+                .text_size(px(12.0))
+                .text_color(rgb(tray_palette::TEXT_SECONDARY))
+                .child(text)
+        };
+
+        let rows =
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .when(
+                    section == TraySection::Pinned && self.favorites.is_empty(),
+                    |col| col.child(empty_note(lang.tray_pinned_empty())),
                 )
-                .children(
-                    self.favorites
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(f_idx, fav_key)| {
+                .when(
+                    section == TraySection::Saved && self.saved_presets.is_empty(),
+                    |col| col.child(empty_note(s.saved_presets_empty)),
+                )
+                .when(section == TraySection::Pinned, |col| {
+                    col.children(self.favorites.iter().enumerate().filter_map(
+                        |(f_idx, fav_key)| {
                             if let Some(hw_idx) = parse_hardware_favorite_key(fav_key) {
                                 let preset = PRESETS.iter().find(|p| p.index == hw_idx)?;
                                 let is_active = connected && active_eq == preset.index;
@@ -959,7 +1065,9 @@ impl TrayPopoverView {
                                                         .text_size(px(12.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                                        .child(preset.title),
+                                                        .child(
+                                                            s.hw_title(preset.index, preset.title),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -970,13 +1078,19 @@ impl TrayPopoverView {
                                                         .text_color(rgb(
                                                             tray_palette::TEXT_SECONDARY,
                                                         ))
-                                                        .child(preset.subtitle)
+                                                        .child(s.hw_subtitle(
+                                                            preset.index,
+                                                            preset.subtitle,
+                                                        ))
                                                         .when(is_active, |row| {
                                                             row.child(
                                                                 div()
                                                                     .text_color(rgb(accent_hex))
                                                                     .font_weight(FontWeight::MEDIUM)
-                                                                    .child("• Active"),
+                                                                    .child(format!(
+                                                                        "• {}",
+                                                                        s.active_badge
+                                                                    )),
                                                             )
                                                         }),
                                                 ),
@@ -1099,7 +1213,10 @@ impl TrayPopoverView {
                                                         ))
                                                         .child(div().min_w_0().truncate().child(
                                                             if preset.desc.is_empty() {
-                                                                preset.source.clone()
+                                                                lang.preset_source_label(
+                                                                    &preset.source,
+                                                                )
+                                                                .to_string()
                                                             } else {
                                                                 preset.desc.clone()
                                                             },
@@ -1109,7 +1226,10 @@ impl TrayPopoverView {
                                                                 div()
                                                                     .text_color(rgb(accent_hex))
                                                                     .font_weight(FontWeight::MEDIUM)
-                                                                    .child("• Active"),
+                                                                    .child(format!(
+                                                                        "• {}",
+                                                                        s.active_badge
+                                                                    )),
                                                             )
                                                         }),
                                                 ),
@@ -1122,355 +1242,44 @@ impl TrayPopoverView {
                                         .into_any_element(),
                                 )
                             }
-                        }),
-                )
-                .child(
-                    div()
-                        .pt(px(8.0))
-                        .pb(px(3.0))
-                        .px(px(10.0))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                        .child("HARDWARE PRESETS"),
-                )
-            })
-            .children(PRESETS.iter().map(|preset| {
-                let is_active = connected && active_eq == preset.index;
-                let preset_idx = preset.index;
-                let accent_hex = preset.accent_hex;
-                let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
-                let fav_key = hardware_favorite_key(preset.index);
-                let just_applied = is_active
-                    && self.apply_confirm_gen > 0
-                    && self.last_applied_key.as_deref() == Some(fav_key.as_str());
-                let confirm_gen = self.apply_confirm_gen;
+                        },
+                    ))
+                })
+                .when(section == TraySection::Modes, |col| {
+                    col.children(PRESETS.iter().map(|preset| {
+                        let is_active = connected && active_eq == preset.index;
+                        let preset_idx = preset.index;
+                        let accent_hex = preset.accent_hex;
+                        let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
+                        let fav_key = hardware_favorite_key(preset.index);
+                        let just_applied = is_active
+                            && self.apply_confirm_gen > 0
+                            && self.last_applied_key.as_deref() == Some(fav_key.as_str());
+                        let confirm_gen = self.apply_confirm_gen;
 
-                div()
-                    .id(SharedString::from(format!(
-                        "cc-preset-row-{}",
-                        preset.index
-                    )))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.5))
-                    .rounded(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .when(connected && !busy, |el| {
-                        el.cursor_pointer()
-                            .hover(|s| s.bg(rgb(tray_palette::BG_HOVER)))
-                            .active(|s| s.bg(rgb(tray_palette::BG_PILL_TRACK)))
-                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.apply_preset(preset_idx, window, cx);
-                            }))
-                    })
-                    .when(!connected || busy, |el| el.opacity(0.6))
-                    .child(
-                        // 35x35 circular badge matching tray.html .preset-badge
                         div()
-                            .size(px(35.0))
-                            .flex_shrink_0()
-                            .rounded(px(99.0))
-                            .bg(rgb(tray_palette::BG_ELEVATED))
-                            .border_1()
-                            .border_color(if is_active {
-                                rgb(tray_palette::ACCENT)
-                            } else {
-                                rgba(0xffffff10)
-                            })
+                            .id(SharedString::from(format!(
+                                "cc-preset-row-{}",
+                                preset.index
+                            )))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(5.5))
+                            .rounded(px(10.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(accent_hex))
-                            .child(preset_badge_symbol(preset.index)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                            .child(preset.title),
-                                    )
-                                    .when(just_applied, |row| {
-                                        row.child(render_tray_confirm_check((
-                                            "tray-hw-check",
-                                            confirm_gen,
-                                        )))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                                    .child(preset.subtitle)
-                                    .when(is_active, |row| {
-                                        row.child(
-                                            div()
-                                                .text_color(rgb(tray_palette::ACCENT))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child("• Active"),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(self.render_star_toggle(
-                        SharedString::from(format!("cc-hw-star-{}", preset.index)),
-                        fav_key,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .text_color(if is_active {
-                                rgb(tray_palette::ACCENT)
-                            } else {
-                                rgb(tray_palette::TEXT_SECONDARY)
+                            .gap(px(12.0))
+                            .when(connected && !busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(tray_palette::BG_HOVER)))
+                                    .active(|s| s.bg(rgb(tray_palette::BG_PILL_TRACK)))
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.apply_preset(preset_idx, window, cx);
+                                    }))
                             })
-                            .opacity(if is_active { 1.0 } else { 0.65 })
-                            .child("›"),
-                    )
-                    .with_spring(
-                        ("cc-preset-spring", preset.index as usize),
-                        SpringAnimation::new(motion::SPRING_SNAP).to(active_target),
-                        |row, emphasis| {
-                            let bg = motion::lerp_rgb_alpha(
-                                tray_palette::BG,
-                                0x00,
-                                tray_palette::ACCENT,
-                                0x18,
-                                emphasis,
-                            );
-                            row.bg(bg)
-                        },
-                    )
-            }))
-            .when(!self.official_presets.is_empty(), |col| {
-                let active_saved = self.active_saved_preset_id.as_deref();
-                col.child(
-                    div()
-                        .pt(px(8.0))
-                        .pb(px(3.0))
-                        .px(px(10.0))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                        .child("OFFICIAL GAME PRESETS (12)"),
-                )
-                .children(
-                    self.official_presets
-                        .iter()
-                        .enumerate()
-                        .map(|(o_idx, preset)| {
-                            let is_active = connected
-                                && active_eq == RAYS_PEQ_INDEX
-                                && active_saved == Some(preset.id.as_str());
-                            let (badge, accent_hex) = preset_badge_and_accent(&preset.id);
-                            let id_click = preset.id.clone();
-                            let title_click = preset.title.clone();
-                            let fav_key = preset.id.clone();
-
-                            div()
-                                .id(SharedString::from(format!("cc-official-row-{o_idx}")))
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(10.0))
-                                .bg(if is_active {
-                                    rgba((accent_hex << 8) | 0x1e)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(12.0))
-                                .when(connected && !busy, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.bg(rgb(tray_palette::BG_HOVER)))
-                                        .active(|s| s.bg(rgb(tray_palette::BG_PILL_TRACK)))
-                                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                                            this.apply_saved_preset(
-                                                id_click.clone(),
-                                                title_click.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                })
-                                .when(!connected || busy, |el| el.opacity(0.6))
-                                .child(
-                                    if let Some(icon) =
-                                        game_icon_for_preset(&preset.id, &preset.title)
-                                    {
-                                        render_game_icon(
-                                            icon,
-                                            35.0,
-                                            8.0,
-                                            if is_active {
-                                                (accent_hex << 8) | 0xcc
-                                            } else {
-                                                0xffffff22
-                                            },
-                                        )
-                                        .into_any_element()
-                                    } else {
-                                        div()
-                                            .size(px(35.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(99.0))
-                                            .bg(rgb(tray_palette::BG_ELEVATED))
-                                            .border_1()
-                                            .border_color(if is_active {
-                                                rgb(accent_hex)
-                                            } else {
-                                                rgba(0xffffff10)
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(accent_hex))
-                                            .child(badge)
-                                            .into_any_element()
-                                    },
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                                .child(preset.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(preset.desc.clone()),
-                                                )
-                                                .when(is_active, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .text_color(rgb(accent_hex))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .child("• Active"),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .child(self.render_star_toggle(
-                                    SharedString::from(format!("cc-off-star-{o_idx}")),
-                                    fav_key,
-                                    cx,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(16.0))
-                                        .text_color(if is_active {
-                                            rgb(accent_hex)
-                                        } else {
-                                            rgb(tray_palette::TEXT_SECONDARY)
-                                        })
-                                        .opacity(if is_active { 1.0 } else { 0.65 })
-                                        .child("›"),
-                                )
-                        }),
-                )
-            })
-            .when(!self.saved_presets.is_empty(), |col| {
-                let active_saved = self.active_saved_preset_id.as_deref();
-                col.child(
-                    div()
-                        .pt(px(8.0))
-                        .pb(px(3.0))
-                        .px(px(10.0))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                        .child("SAVED WEBSITE PRESETS"),
-                )
-                .children(self.saved_presets.iter().enumerate().map(|(s_idx, saved)| {
-                    let is_active = connected
-                        && active_eq == RAYS_PEQ_INDEX
-                        && active_saved == Some(saved.id.as_str());
-                    let id_click = saved.id.clone();
-                    let title_click = saved.title.clone();
-                    let fav_key = saved.id.clone();
-
-                    div()
-                        .id(SharedString::from(format!("cc-saved-row-{s_idx}")))
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(7.5))
-                        .rounded(px(10.0))
-                        .bg(if is_active {
-                            rgba(0x22d3ee24)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .when(connected && !busy, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(rgb(tray_palette::BG_HOVER)))
-                                .active(|s| s.bg(rgb(tray_palette::BG_PILL_TRACK)))
-                                .on_click(cx.listener(move |this, _ev, window, cx| {
-                                    this.apply_saved_preset(
-                                        id_click.clone(),
-                                        title_click.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .when(!connected || busy, |el| el.opacity(0.6))
-                        .child(
-                            if let Some(icon) = game_icon_for_preset(&saved.id, &saved.title) {
-                                render_game_icon(
-                                    icon,
-                                    35.0,
-                                    8.0,
-                                    if is_active { 0x22d3eecc } else { 0xffffff22 },
-                                )
-                                .into_any_element()
-                            } else {
+                            .when(!connected || busy, |el| el.opacity(0.6))
+                            .child(
+                                // 35x35 circular badge matching tray.html .preset-badge
                                 div()
                                     .size(px(35.0))
                                     .flex_shrink_0()
@@ -1487,61 +1296,341 @@ impl TrayPopoverView {
                                     .justify_center()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(tray_palette::ACCENT))
-                                    .child("★")
+                                    .text_color(rgb(accent_hex))
+                                    .child(preset_badge_symbol(preset.index)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(tray_palette::TEXT_PRIMARY))
+                                                    .child(s.hw_title(preset.index, preset.title)),
+                                            )
+                                            .when(just_applied, |row| {
+                                                row.child(render_tray_confirm_check((
+                                                    "tray-hw-check",
+                                                    confirm_gen,
+                                                )))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(tray_palette::TEXT_SECONDARY))
+                                            .child(s.hw_subtitle(preset.index, preset.subtitle))
+                                            .when(is_active, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_color(rgb(tray_palette::ACCENT))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(format!("• {}", s.active_badge)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(self.render_star_toggle(
+                                SharedString::from(format!("cc-hw-star-{}", preset.index)),
+                                fav_key,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .text_color(if is_active {
+                                        rgb(tray_palette::ACCENT)
+                                    } else {
+                                        rgb(tray_palette::TEXT_SECONDARY)
+                                    })
+                                    .opacity(if is_active { 1.0 } else { 0.65 })
+                                    .child("›"),
+                            )
+                            .with_spring(
+                                ("cc-preset-spring", preset.index as usize),
+                                SpringAnimation::new(motion::SPRING_SNAP).to(active_target),
+                                |row, emphasis| {
+                                    let bg = motion::lerp_rgb_alpha(
+                                        tray_palette::BG,
+                                        0x00,
+                                        tray_palette::ACCENT,
+                                        0x18,
+                                        emphasis,
+                                    );
+                                    row.bg(bg)
+                                },
+                            )
+                    }))
+                })
+                .when(section == TraySection::Games, |col| {
+                    col.children(self.official_presets.chunks(2).enumerate().map(
+                        |(row_idx, pair)| {
+                            div().w_full().flex().gap(px(4.0)).children(
+                                pair.iter().enumerate().map(|(col_idx, preset)| {
+                                    self.render_game_tile(row_idx * 2 + col_idx, preset, cx)
+                                }),
+                            )
+                        },
+                    ))
+                })
+                .when(section == TraySection::Saved, |col| {
+                    let active_saved = self.active_saved_preset_id.as_deref();
+                    col.children(self.saved_presets.iter().enumerate().map(|(s_idx, saved)| {
+                        let is_active = connected
+                            && active_eq == RAYS_PEQ_INDEX
+                            && active_saved == Some(saved.id.as_str());
+                        let id_click = saved.id.clone();
+                        let title_click = saved.title.clone();
+                        let fav_key = saved.id.clone();
+
+                        div()
+                            .id(SharedString::from(format!("cc-saved-row-{s_idx}")))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.5))
+                            .rounded(px(10.0))
+                            .bg(if is_active {
+                                rgba(0x22d3ee24)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .when(connected && !busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(tray_palette::BG_HOVER)))
+                                    .active(|s| s.bg(rgb(tray_palette::BG_PILL_TRACK)))
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.apply_saved_preset(
+                                            id_click.clone(),
+                                            title_click.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .when(!connected || busy, |el| el.opacity(0.6))
+                            .child(
+                                if let Some(icon) = game_icon_for_preset(&saved.id, &saved.title) {
+                                    render_game_icon(
+                                        icon,
+                                        35.0,
+                                        8.0,
+                                        if is_active { 0x22d3eecc } else { 0xffffff22 },
+                                    )
                                     .into_any_element()
-                            },
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
+                                } else {
                                     div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                        .child(saved.title.clone()),
-                                )
-                                .child(
-                                    div()
+                                        .size(px(35.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(99.0))
+                                        .bg(rgb(tray_palette::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            rgb(tray_palette::ACCENT)
+                                        } else {
+                                            rgba(0xffffff10)
+                                        })
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                                        .child(format!("{} • {}", saved.source, saved.author))
-                                        .when(is_active, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_color(rgb(tray_palette::ACCENT))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("• Active"),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(self.render_star_toggle(
-                            SharedString::from(format!("cc-saved-star-{s_idx}")),
-                            fav_key,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .text_color(if is_active {
-                                    rgb(tray_palette::ACCENT)
-                                } else {
-                                    rgb(tray_palette::TEXT_SECONDARY)
-                                })
-                                .opacity(if is_active { 1.0 } else { 0.65 })
-                                .child("›"),
-                        )
-                }))
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(tray_palette::ACCENT))
+                                        .child("★")
+                                        .into_any_element()
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(tray_palette::TEXT_PRIMARY))
+                                            .child(saved.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(tray_palette::TEXT_SECONDARY))
+                                            .child(format!(
+                                                "{} • {}",
+                                                lang.preset_source_label(&saved.source),
+                                                saved.author
+                                            ))
+                                            .when(is_active, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_color(rgb(tray_palette::ACCENT))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(format!("• {}", s.active_badge)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(self.render_star_toggle(
+                                SharedString::from(format!("cc-saved-star-{s_idx}")),
+                                fav_key,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .text_color(if is_active {
+                                        rgb(tray_palette::ACCENT)
+                                    } else {
+                                        rgb(tray_palette::TEXT_SECONDARY)
+                                    })
+                                    .opacity(if is_active { 1.0 } else { 0.65 })
+                                    .child("›"),
+                            )
+                    }))
+                });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(render_sliding_segmented_control(
+                "tray-section-seg",
+                TraySection::ALL.iter().position(|&t| t == section),
+                79.0,
+                true,
+                SegmentedTone::Cyan,
+                section_options,
+            ))
+            .child(self.render_list("tray-presets-list", tray_palette::BG, 8.0, rows, cx))
+    }
+
+    /// Compact tile so all official games fit in the popover at once.
+    fn render_game_tile(
+        &self,
+        index: usize,
+        preset: &SavedPreset,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let connected = self.device_status.connected;
+        let busy = self.busy;
+        let is_active = connected
+            && self.device_status.active_eq_index == RAYS_PEQ_INDEX
+            && self.active_saved_preset_id.as_deref() == Some(preset.id.as_str());
+        let (badge, accent_hex) = preset_badge_and_accent(&preset.id);
+        let id_click = preset.id.clone();
+        let title_click = preset.title.clone();
+        let icon_border = if is_active {
+            (accent_hex << 8) | 0xcc
+        } else {
+            0xffffff22
+        };
+
+        div()
+            .id(SharedString::from(format!("cc-official-row-{index}")))
+            .flex_1()
+            .flex_basis(px(0.0))
+            .min_w_0()
+            .pl(px(8.0))
+            .pr(px(4.0))
+            .py(px(7.0))
+            .rounded(px(10.0))
+            .bg(if is_active {
+                rgba((accent_hex << 8) | 0x1e)
+            } else {
+                rgba(0x00000000)
             })
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .when(connected && !busy, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(rgb(tray_palette::BG_HOVER)))
+                    .active(|s| s.bg(rgb(tray_palette::BG_PILL_TRACK)))
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.apply_saved_preset(id_click.clone(), title_click.clone(), window, cx);
+                    }))
+            })
+            .when(!connected || busy, |el| el.opacity(0.6))
+            .child(
+                if let Some(icon) = game_icon_for_preset(&preset.id, &preset.title) {
+                    render_game_icon(icon, 26.0, 7.0, icon_border).into_any_element()
+                } else {
+                    div()
+                        .size(px(26.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(accent_hex))
+                        .child(badge)
+                        .into_any_element()
+                },
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_active {
+                        rgb(tray_palette::ACCENT)
+                    } else {
+                        rgb(tray_palette::TEXT_PRIMARY)
+                    })
+                    .child(compact_preset_title(&preset.title)),
+            )
+            .child(self.render_star_toggle(
+                SharedString::from(format!("cc-off-star-{index}")),
+                preset.id.clone(),
+                cx,
+            ))
+    }
+
+    /// The one scrollable region a tab may have; see [`list_box`].
+    fn render_list(
+        &self,
+        id: &'static str,
+        base_rgb: u32,
+        gutter_px: f32,
+        content: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        list_box(
+            id,
+            &self.tab_scroll_handle,
+            gutter_px,
+            base_rgb,
+            base_rgb,
+            content,
+            cx.listener(|this, event, window, cx| {
+                this.handle_tab_scroll_wheel(event, window, cx);
+            }),
+        )
     }
 
     fn saved_preset_title(&self, id: &str) -> Option<&str> {
@@ -1553,6 +1642,9 @@ impl TrayPopoverView {
     }
 
     fn render_auto_game_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.backend.language();
+        let s = lang.strings();
+        let rule_count = self.game_status.rules.len();
         let enabled = self.game_status.enabled;
         let revert = self.game_status.revert_on_exit;
         let detected = self
@@ -1569,19 +1661,36 @@ impl TrayPopoverView {
             .or_else(|| {
                 self.game_status
                     .active_rule_preset
-                    .map(|idx| preset_short_name(idx).to_string())
+                    .map(|idx| lang.preset_short_name(idx).to_string())
             });
         let active_label = match (&detected, active_preset_label) {
             (Some(name), Some(preset)) => format!("{name} ({preset})"),
             (Some(name), None) => name.clone(),
-            (None, _) if enabled => "Scanning...".to_string(),
-            _ => "Paused".to_string(),
+            (None, _) if enabled => lang.tray_scanning().to_string(),
+            _ => lang.tray_paused().to_string(),
         };
-        let exe_filter = self.exe_input.read(cx).value().to_string();
-        let filtered_running = filter_running_exes(&self.running_exes, &exe_filter);
+        let confirming = self.confirm_clear_rules && rule_count > 0;
+        let view_options = [
+            (
+                false,
+                "tray-game-rules",
+                format!("{} ({rule_count})", s.game_rules_title),
+            ),
+            (true, "tray-game-add", lang.tray_add_game().to_string()),
+        ]
+        .into_iter()
+        .map(|(adding, id, label)| SegmentedOption {
+            id: SharedString::from(id),
+            label: SharedString::from(label),
+            disabled: false,
+            on_click: Box::new(cx.listener(move |this, _ev, window, cx| {
+                this.set_adding_rule(adding, window, cx);
+            })),
+        })
+        .collect();
 
         div()
-            .w_full()
+            .size_full()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1605,15 +1714,13 @@ impl TrayPopoverView {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child("Auto-Detect Game Mode"),
+                                    .child(s.game_title),
                             )
-                            .child(
-                                Switch::new("tray-gm-enable")
-                                    .checked(enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
-                                        this.toggle_game_mode(*checked, cx);
-                                    })),
-                            ),
+                            .child(Switch::new("tray-gm-enable").checked(enabled).on_click(
+                                cx.listener(|this, checked: &bool, _w, cx| {
+                                    this.toggle_game_mode(*checked, cx);
+                                }),
+                            )),
                     )
                     .child(
                         div()
@@ -1624,7 +1731,7 @@ impl TrayPopoverView {
                             .child(
                                 div()
                                     .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                                    .child("Active Game"),
+                                    .child(lang.tray_active_game()),
                             )
                             .child(
                                 div()
@@ -1646,256 +1753,134 @@ impl TrayPopoverView {
                             .child(
                                 div()
                                     .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                                    .child("Revert to Default on Exit"),
+                                    .child(s.game_revert_switch),
                             )
-                            .child(
-                                Switch::new("tray-gm-revert")
-                                    .checked(revert)
-                                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
-                                        this.toggle_revert_on_exit(*checked, cx);
-                                    })),
-                            ),
+                            .child(Switch::new("tray-gm-revert").checked(revert).on_click(
+                                cx.listener(|this, checked: &bool, _w, cx| {
+                                    this.toggle_revert_on_exit(*checked, cx);
+                                }),
+                            )),
                     ),
             )
             .child(
-                // Card 2: Add / Map Game (.exe)
+                // Card 2: either the rules list or the "Add game" form
                 div()
                     .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .p(px(10.0))
                     .rounded(px(10.0))
                     .bg(rgb(tray_palette::BG_ELEVATED))
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child("Add / Map Game (.exe)"),
-                            )
-                            .child(
-                                Button::new("tray-pick-exe")
-                                    .secondary()
-                                    .xsmall()
-                                    .loading(self.picker_loading)
-                                    .label("Running .exe")
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.toggle_running_picker(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().child(Input::new(&self.exe_input).xsmall()))
-                            .child(
-                                Button::new("tray-add-rule")
-                                    .primary()
-                                    .xsmall()
-                                    .disabled(
-                                        normalize_exe_name(&exe_filter).is_empty()
-                                            || (self.new_rule_preset.is_none()
-                                                && self.new_rule_saved_preset_id.is_none()),
-                                    )
-                                    .label("Assign")
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.add_game_rule(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(GAME_MODE_PRESET_ORDER.into_iter().map(|idx| {
-                                let selected = self.new_rule_saved_preset_id.is_none()
-                                    && self.new_rule_preset == Some(idx);
-                                let btn = Button::new(SharedString::from(format!(
-                                    "tray-new-preset-{idx}"
-                                )))
-                                .xsmall()
-                                .label(preset_short_name(idx))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.new_rule_preset = Some(idx);
-                                    this.new_rule_saved_preset_id = None;
-                                    cx.notify();
-                                }));
-                                if selected {
-                                    btn.primary()
-                                } else {
-                                    btn.secondary()
-                                }
-                            }))
-                            .children(
-                                self.official_presets
-                                    .iter()
-                                    .chain(self.saved_presets.iter())
-                                    .enumerate()
-                                    .map(|(s_idx, saved)| {
-                                        let selected = self.new_rule_saved_preset_id.as_deref()
-                                            == Some(saved.id.as_str());
-                                        let id_click = saved.id.clone();
-                                        let btn = Button::new(SharedString::from(format!(
-                                            "tray-new-saved-preset-{s_idx}"
-                                        )))
-                                        .xsmall()
-                                        .label(format!("★ {}", compact_preset_title(&saved.title)))
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.new_rule_preset = None;
-                                            this.new_rule_saved_preset_id =
-                                                Some(id_click.clone());
-                                            cx.notify();
-                                        }));
-                                        if selected {
-                                            btn.primary()
-                                        } else {
-                                            btn.secondary()
-                                        }
-                                    }),
-                            ),
-                    )
-                    .when(self.picker_open, |card| {
-                        card.child(
-                            div()
-                                .relative()
-                                .max_h(px(90.0))
-                                .p(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(tray_palette::BG))
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .overflow_hidden()
-                                .when(self.picker_loading && filtered_running.is_empty(), |box_el| {
-                                    const TRAY_CHIPS: [f32; 6] = [66.0, 88.0, 74.0, 96.0, 62.0, 80.0];
-                                    box_el.children(TRAY_CHIPS.into_iter().enumerate().map(
-                                        |(idx, w)| {
-                                            div()
-                                                .w(px(w))
-                                                .h(px(22.0))
-                                                .rounded(px(5.0))
-                                                .with_animation(
-                                                    ("tray-run-skel", idx),
-                                                    motion::skeleton_animation(),
-                                                    move |chip, phase| {
-                                                        chip.bg(motion::skeleton_shimmer_bg(
-                                                            phase, idx,
-                                                        ))
-                                                    },
-                                                )
-                                        },
-                                    ))
-                                })
-                                .children(filtered_running.into_iter().take(12).map(|exe| {
-                                    let exe_click = exe.clone();
-                                    Button::new(SharedString::from(format!("tray-run-{exe}")))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(exe)
-                                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                                            this.exe_input.update(cx, |s, cx| {
-                                                s.set_value(exe_click.clone(), window, cx)
-                                            });
-                                            this.picker_open = false;
-                                            cx.notify();
-                                        }))
-                                }))
-                                .with_animation(
-                                    ("tray-picker-enter", self.picker_gen),
-                                    motion::enter_animation(motion::DURATION_PANEL),
-                                    |el, t| {
-                                        el.opacity(t)
-                                            .top(px(-motion::SLIDE_PANEL_PX * (1.0 - t)))
-                                    },
-                                ),
-                        )
-                    }),
-            )
-            .child(
-                // Card 3: Rules List
-                div()
-                    .w_full()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(tray_palette::BG_ELEVATED))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child(format!("Game Rules ({})", self.game_status.rules.len())),
-                            )
-                            .child(
-                                Button::new("tray-reset-rules")
-                                    .secondary()
-                                    .xsmall()
-                                    .disabled(self.game_status.rules.is_empty())
-                                    .label("Clear All")
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.reset_rules(cx);
-                                    })),
-                            ),
-                    )
                     .child(
                         div()
                             .w_full()
+                            .h(px(28.0))
+                            .flex_shrink_0()
                             .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .when(self.game_status.rules.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .py(px(10.0))
-                                        .px(px(6.0))
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(tray_palette::TEXT_SECONDARY))
-                                        .child(
-                                            "No games assigned yet. Pick a .exe and choose an EQ above.",
-                                        ),
-                                )
+                            .items_center()
+                            .gap(px(6.0))
+                            // The confirmation needs the whole row.
+                            .when(!confirming, |row| {
+                                row.child(render_sliding_segmented_control(
+                                    "tray-game-seg",
+                                    Some(usize::from(self.adding_rule)),
+                                    98.0,
+                                    true,
+                                    SegmentedTone::Cyan,
+                                    view_options,
+                                ))
                             })
-                            .children(self.game_status.rules.iter().enumerate().map(
-                                |(idx, rule)| {
-                                    let exe_t = rule.exe_name.clone();
-                                    let title_t = rule.display_name.clone();
-                                    let preset_t = rule.preset_index;
-                                    let saved_t = rule.saved_preset_id.clone();
-                                    let exe_del = rule.exe_name.clone();
-                                    let preset_desc = rule
-                                        .saved_preset_id
-                                        .as_deref()
-                                        .and_then(|id| self.saved_preset_title(id))
-                                        .map(|t| format!("★ {t}"))
-                                        .unwrap_or_else(|| {
-                                            preset_short_name(rule.preset_index).to_string()
-                                        });
-
-                                    let rule_icon = game_icon_for_rule(
-                                        rule.saved_preset_id.as_deref(),
-                                        &rule.exe_name,
-                                        &rule.display_name,
-                                    );
-
+                            .child(div().flex_1())
+                            .when(!self.adding_rule, |row| {
+                                row.child(if confirming {
+                                    // Cancel sits where "Clear All" was, so an accidental
+                                    // double-click cancels instead of deleting everything.
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Button::new("tray-confirm-clear-rules")
+                                                .danger()
+                                                .xsmall()
+                                                .label(lang.game_confirm_clear(rule_count))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.reset_rules(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("tray-cancel-clear-rules")
+                                                .secondary()
+                                                .min_w(px(60.0))
+                                                .xsmall()
+                                                .label(s.settings_cancel_btn)
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.confirm_clear_rules = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    Button::new("tray-reset-rules")
+                                        .secondary()
+                                        .xsmall()
+                                        .disabled(rule_count == 0)
+                                        .label(s.game_clear_all)
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_clear_rules = true;
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                })
+                            }),
+                    )
+                    .map(|card| {
+                        if self.adding_rule {
+                            self.render_add_rule_form(card, cx).into_any_element()
+                        } else {
+                            let rules = div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .when(self.game_status.rules.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .py(px(10.0))
+                                            .px(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(tray_palette::TEXT_SECONDARY))
+                                            .child(lang.tray_rules_empty()),
+                                    )
+                                })
+                                .children(self.game_status.rules.iter().enumerate().map(
+                                    |(idx, rule)| {
+                                        let exe_t = rule.exe_name.clone();
+                                        let title_t = rule.display_name.clone();
+                                        let preset_t = rule.preset_index;
+                                        let saved_t = rule.saved_preset_id.clone();
+                                        let exe_del = rule.exe_name.clone();
+                                        let preset_desc = rule
+                                            .saved_preset_id
+                                            .as_deref()
+                                            .and_then(|id| self.saved_preset_title(id))
+                                            .map(|t| format!("★ {t}"))
+                                            .unwrap_or_else(|| {
+                                                lang.preset_short_name(rule.preset_index)
+                                                    .to_string()
+                                            });
+
+                                        let rule_icon = game_icon_for_rule(
+                                            rule.saved_preset_id.as_deref(),
+                                            &rule.exe_name,
+                                            &rule.display_name,
+                                        );
+
+                                        div()
                                         .w_full()
                                         .px(px(6.0))
                                         .py(px(4.0))
@@ -1914,10 +1899,7 @@ impl TrayPopoverView {
                                                 .gap(px(7.0))
                                                 .when_some(rule_icon, |row, icon| {
                                                     row.child(render_game_icon(
-                                                        icon,
-                                                        22.0,
-                                                        5.0,
-                                                        0xffffff22,
+                                                        icon, 22.0, 5.0, 0xffffff22,
                                                     ))
                                                 })
                                                 .child(
@@ -1988,13 +1970,116 @@ impl TrayPopoverView {
                                                     )),
                                                 ),
                                         )
-                                },
-                            )),
-                    ),
+                                    },
+                                ));
+                            card.child(self.render_list(
+                                "tray-rules-list",
+                                tray_palette::BG_ELEVATED,
+                                10.0,
+                                rules,
+                                cx,
+                            ))
+                            .into_any_element()
+                        }
+                    }),
             )
     }
 
+    /// Appends the "Add game" form: running programs, the `.exe` field, and the EQ to assign.
+    fn render_add_rule_form(
+        &self,
+        card: gpui_kit::Div,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.backend.language();
+        let s = lang.strings();
+        let exe_filter = self.exe_input.read(cx).value().to_string();
+        let programs = filter_running_exes(&self.running_exes, &exe_filter);
+        let chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.0))
+            .when(self.picker_loading && programs.is_empty(), |list| {
+                const CHIP_WIDTHS: [f32; 6] = [66.0, 88.0, 74.0, 96.0, 62.0, 80.0];
+                list.children(CHIP_WIDTHS.into_iter().enumerate().map(|(idx, w)| {
+                    div().w(px(w)).h(px(22.0)).rounded(px(5.0)).with_animation(
+                        ("tray-run-skel", idx),
+                        motion::skeleton_animation(),
+                        move |chip, phase| chip.bg(motion::skeleton_shimmer_bg(phase, idx)),
+                    )
+                }))
+            })
+            .when(!self.picker_loading && programs.is_empty(), |list| {
+                list.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(tray_palette::TEXT_SECONDARY))
+                        .child(s.game_no_procs),
+                )
+            })
+            .children(programs.into_iter().map(|exe| {
+                let exe_click = exe.clone();
+                Button::new(SharedString::from(format!("tray-run-{exe}")))
+                    .secondary()
+                    .xsmall()
+                    .label(exe)
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.exe_input
+                            .update(cx, |s, cx| s.set_value(exe_click.clone(), window, cx));
+                        cx.notify();
+                    }))
+            }));
+        let weak = cx.weak_entity();
+
+        card.child(self.render_list(
+            "tray-running-list",
+            tray_palette::BG_ELEVATED,
+            10.0,
+            chips,
+            cx,
+        ))
+        .child(Input::new(&self.exe_input).small())
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_1().min_w_0().child(render_eq_dropdown(
+                    "tray-eq-select",
+                    lang,
+                    self.new_rule_preset,
+                    self.new_rule_saved_preset_id.clone(),
+                    &self.official_presets,
+                    &self.saved_presets,
+                    move |choice, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            (this.new_rule_preset, this.new_rule_saved_preset_id) =
+                                choice.into_selection();
+                            cx.notify();
+                        });
+                    },
+                )))
+                .child(
+                    Button::new("tray-add-rule")
+                        .primary()
+                        .small()
+                        .disabled(
+                            normalize_exe_name(&exe_filter).is_empty()
+                                || (self.new_rule_preset.is_none()
+                                    && self.new_rule_saved_preset_id.is_none()),
+                        )
+                        .label(s.game_assign_btn)
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.add_game_rule(window, cx);
+                        })),
+                ),
+        )
+    }
+
     fn render_gain_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.backend.language();
         let connected = self.device_status.connected;
         let busy = self.busy;
         let vid_pid = format_vid_pid(self.device_status.vendor_id, self.device_status.product_id);
@@ -2023,7 +2108,7 @@ impl TrayPopoverView {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child("DAC Global Gain"),
+                                    .child(lang.strings().dac_output_gain),
                             )
                             .child(
                                 div()
@@ -2067,17 +2152,20 @@ impl TrayPopoverView {
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
-                    .child(info_row("Device", self.device_status.product_name.clone()))
                     .child(info_row(
-                        "Connection",
+                        lang.tray_device(),
+                        self.device_status.product_name.clone(),
+                    ))
+                    .child(info_row(
+                        lang.tray_connection(),
                         if connected {
-                            "USB-HID Direct".to_string()
+                            lang.tray_usb_direct().to_string()
                         } else {
-                            "Disconnected".to_string()
+                            lang.tray_disconnected().to_string()
                         },
                     ))
                     .child(info_row(
-                        "Firmware",
+                        lang.tray_firmware(),
                         self.device_status.firmware_version.clone(),
                     ))
                     .child(info_row("USB VID : PID", vid_pid)),
@@ -2085,6 +2173,8 @@ impl TrayPopoverView {
     }
 
     fn render_icon_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.backend.language();
+        let s = lang.strings();
         let preview = self.icon_preview.clone();
         let active_shape = self.icon_spec.shape;
         let active_glyph = self.icon_spec.glyph;
@@ -2114,14 +2204,14 @@ impl TrayPopoverView {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child("Tray Icon Preview"),
+                                    .child(lang.tray_icon_preview()),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(tray_palette::ACCENT))
-                                    .child("64×64 Live"),
+                                    .child("64×64"),
                             ),
                     )
                     .child(
@@ -2157,15 +2247,15 @@ impl TrayPopoverView {
                                     .child(
                                         div().flex().gap(px(4.0)).children(
                                             [
-                                                (IconShape::Circle, "Circle"),
-                                                (IconShape::Squircle, "Squircle"),
-                                                (IconShape::None, "Clear"),
+                                                (IconShape::Circle, s.shape_circle),
+                                                (IconShape::Squircle, s.shape_squircle),
+                                                (IconShape::None, s.shape_clear),
                                             ]
                                             .into_iter()
                                             .map(
                                                 |(shape, label)| {
                                                     let btn = Button::new(SharedString::from(
-                                                        format!("tray-shape-{label}"),
+                                                        format!("tray-shape-{shape:?}"),
                                                     ))
                                                     .xsmall()
                                                     .flex_1()
@@ -2192,16 +2282,16 @@ impl TrayPopoverView {
                                     .child(
                                         div().flex().gap(px(4.0)).children(
                                             [
-                                                (IconGlyph::Headphone, "IEM"),
-                                                (IconGlyph::Bolt, "Bolt"),
-                                                (IconGlyph::Wave, "EQ"),
-                                                (IconGlyph::Text, "Text"),
+                                                (IconGlyph::Headphone, s.glyph_iem),
+                                                (IconGlyph::Bolt, s.glyph_bolt),
+                                                (IconGlyph::Wave, s.glyph_eq),
+                                                (IconGlyph::Text, s.glyph_text),
                                             ]
                                             .into_iter()
                                             .map(
                                                 |(glyph, label)| {
                                                     let btn = Button::new(SharedString::from(
-                                                        format!("tray-glyph-{label}"),
+                                                        format!("tray-glyph-{glyph:?}"),
                                                     ))
                                                     .xsmall()
                                                     .flex_1()
@@ -2248,7 +2338,7 @@ impl TrayPopoverView {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(tray_palette::TEXT_PRIMARY))
-                                    .child("Accent & Badge Text"),
+                                    .child(lang.tray_accent_badge()),
                             )
                             .child(
                                 div()
@@ -2290,7 +2380,7 @@ impl TrayPopoverView {
                             .secondary()
                             .xsmall()
                             .flex_1()
-                            .label("Reset Default")
+                            .label(s.settings_reset_default)
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.reset_custom_icon(cx);
                             })),
@@ -2300,7 +2390,7 @@ impl TrayPopoverView {
                             .primary()
                             .xsmall()
                             .flex_1()
-                            .label("Apply to Tray")
+                            .label(s.settings_apply_tray)
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.apply_custom_icon(cx);
                             })),
@@ -2375,7 +2465,7 @@ impl Render for TrayPopoverView {
                 .or_else(|| {
                     self.game_status
                         .active_rule_preset
-                        .map(|i| preset_short_name(i).to_string())
+                        .map(|i| self.backend.language().preset_short_name(i).to_string())
                 });
             match preset_name {
                 Some(p) => format!("{game_name} · {p}"),
@@ -2394,17 +2484,33 @@ impl Render for TrayPopoverView {
         let body_inner = match active_tab {
             TrayTab::Presets => self.render_presets_tab(cx).into_any_element(),
             TrayTab::AutoGame => self.render_auto_game_tab(cx).into_any_element(),
-            TrayTab::Gain => self.render_gain_tab(cx).into_any_element(),
-            TrayTab::Icon => self.render_icon_tab(cx).into_any_element(),
+            // These two fit as they are; the list box only covers unusually large text.
+            TrayTab::Gain => {
+                let content = self.render_gain_tab(cx).into_any_element();
+                self.render_list("tray-gain", tray_palette::BG, 8.0, content, cx)
+                    .into_any_element()
+            }
+            TrayTab::Icon => {
+                let content = self.render_icon_tab(cx).into_any_element();
+                self.render_list("tray-icon", tray_palette::BG, 8.0, content, cx)
+                    .into_any_element()
+            }
         };
 
+        let body_column = div()
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .px(px(8.0))
+            .pb(px(6.0))
+            .child(body_inner);
         let body = if tab_gen == 0 {
-            div().w_full().child(body_inner).into_any_element()
+            body_column.into_any_element()
         } else {
-            div()
-                .relative()
-                .w_full()
-                .child(body_inner)
+            body_column
                 .with_animation(
                     ("tray-tab-enter", tab_gen),
                     motion::enter_animation(motion::DURATION_POPOVER),
@@ -2521,7 +2627,7 @@ impl Render for TrayPopoverView {
                                 Button::new("tray-hdr-game")
                                     .ghost()
                                     .xsmall()
-                                    .label("Game")
+                                    .label(self.backend.language().strings().tray_tab_auto_game)
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.switch_tab(TrayTab::AutoGame, cx);
                                     })),
@@ -2629,57 +2735,8 @@ impl Render for TrayPopoverView {
                     ))
                 }
             })
-            // Scrollable active tab panel with smooth wheel glide, elastic bounce & soft edge feathers
-            .child({
-                let tray_offset_y: f32 = self.tab_scroll_handle.offset().y.into();
-                let tray_max_y: f32 = self.tab_scroll_handle.max_offset().y.into();
-                let tray_scroll_inner = div()
-                    .id("tray-tab-scroll-area")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.tab_scroll_handle)
-                    .lock_scroll_axis()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_none()
-                            .h_auto()
-                            .min_h_full()
-                            .px(px(8.0))
-                            .pb(px(6.0))
-                            .on_scroll(cx.listener(|this, event, window, cx| {
-                                this.handle_tab_scroll_wheel(event, window, cx);
-                            }))
-                            .child(body),
-                    );
-
-                div()
-                    .id("tray-tab-scroll")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        ScrollBounce::new(
-                            "tray-scroll-bounce",
-                            &self.tab_scroll_handle,
-                            tray_scroll_inner,
-                        )
-                        .enabled(!cx.reduce_motion()),
-                    )
-                    .child(render_scroll_edge_feathers(
-                        tray_offset_y,
-                        tray_max_y,
-                        tray_palette::BG,
-                        tray_palette::BG,
-                        true,
-                    ))
-                    .vertical_scrollbar(&self.tab_scroll_handle)
-            })
+            // Active tab: fills the space left, and only its list box scrolls
+            .child(body)
             // Footer matching tray.html (Start with Windows, Lightweight mode, Open main window, Quit)
             .child(
                 div()
@@ -2846,6 +2903,160 @@ mod tests {
         assert!(y.is_finite());
         assert_eq!(x, SCREEN_MARGIN);
         assert_eq!(y, SCREEN_MARGIN);
+    }
+
+    async fn open_test_popover(
+        cx: &mut gpui_kit::TestAppContext,
+        lang: crate::i18n::Language,
+        label: &str,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<TrayPopoverView>) {
+        let dir = std::env::temp_dir().join(format!(
+            "moondrop_tray_{label}_{}_{}",
+            std::process::id(),
+            lang.code()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hid = crate::hid::HidManager::new().expect("hid manager");
+        let backend = Arc::new(AppBackend::new_with_data_dir(hid, Some(dir)));
+        backend.set_language(lang);
+        for index in 0..12 {
+            let exe = format!("game-{index}.exe");
+            backend
+                .upsert_game_rule_with_saved(&exe, &exe, 3, None, true)
+                .unwrap();
+        }
+        for index in [0, 3, 4] {
+            backend
+                .toggle_favorite(&hardware_favorite_key(index))
+                .unwrap();
+        }
+        let (action_tx, _) = std::sync::mpsc::channel();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_dark_theme(cx);
+        });
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        gpui_kit::size(px(POPOVER_WIDTH), px(POPOVER_HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| TrayPopoverView::new(backend, action_tx, None, false, window, cx))
+                },
+            )
+        })
+        .await
+        .expect("open test popover")
+    }
+
+    #[gpui_kit::test]
+    async fn every_tab_fits_the_popover(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        // (tab, section, add-game form, may the list scroll, smallest usable list height)
+        let states = [
+            (TrayTab::Presets, TraySection::Pinned, false, false, 200.0),
+            (TrayTab::Presets, TraySection::Modes, false, false, 200.0),
+            (TrayTab::Presets, TraySection::Games, false, false, 200.0),
+            (TrayTab::AutoGame, TraySection::Modes, false, true, 120.0),
+            (TrayTab::AutoGame, TraySection::Modes, true, true, 80.0),
+            (TrayTab::Gain, TraySection::Modes, false, false, 200.0),
+            (TrayTab::Icon, TraySection::Modes, false, false, 200.0),
+        ];
+        let mut problems = Vec::new();
+        for lang in crate::i18n::Language::ALL {
+            let (handle, view) = open_test_popover(cx, lang, "fit").await;
+            for (tab, section, adding, may_scroll, min_height) in states {
+                for hint in [None, Some(lang.msg_preset_saved("VALORANT TEC B1ackovo"))] {
+                    let (overflow, height): (f32, f32) = cx
+                        .update_window(handle, |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                v.active_tab = tab;
+                                v.section = section;
+                                v.adding_rule = adding;
+                                v.status_hint = hint.clone();
+                                v.running_exes =
+                                    (0..80).map(|i| format!("program-{i}.exe")).collect();
+                                cx.notify();
+                            });
+                            window.render_frame(cx);
+                            window.render_frame(cx);
+                            let list = &view.read(cx).tab_scroll_handle;
+                            (list.max_offset().y.into(), list.bounds().size.height.into())
+                        })
+                        .unwrap();
+                    let state = format!(
+                        "{} {tab:?}/{section:?} adding={adding} hint={}: overflow {overflow:.0}, list {height:.0}",
+                        lang.code(),
+                        hint.is_some()
+                    );
+                    if (!may_scroll && overflow > 0.5) || height < min_height {
+                        problems.push(state);
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "does not fit: {problems:#?}");
+    }
+
+    #[gpui_kit::test]
+    async fn add_game_form_assigns_a_rule_and_clear_all_asks_first(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (handle, view) = open_test_popover(cx, crate::i18n::Language::En, "flow").await;
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.adding_rule = true;
+                v.active_tab = TrayTab::AutoGame;
+                v.running_exes = vec!["cs2.exe".into()];
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("tray-run-cs2.exe", cx);
+            window.click("tray-eq-select", cx);
+            window.render_frame(cx);
+            let item = window
+                .within("popup-menu")
+                .find_by_label("FPS 2")
+                .bounds()
+                .center();
+            use gpui_kit::test::TestEventExt as _;
+            window.pointer_down(item, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(item, gpui_kit::MouseButton::Left, cx);
+            window.click("tray-add-rule", cx);
+
+            let rule_count = |cx: &gpui_kit::App| view.read(cx).game_status.rules.len();
+            let v = view.read(cx);
+            let rule = v
+                .game_status
+                .rules
+                .iter()
+                .find(|r| r.exe_name == "cs2.exe")
+                .expect("rule was added");
+            assert_eq!(rule.preset_index, 4);
+            assert!(!v.adding_rule, "returns to the rules list");
+            assert_eq!(rule_count(cx), 13);
+
+            window.render_frame(cx);
+            let clear_all = window.find("tray-reset-rules").bounds();
+            window.click("tray-reset-rules", cx);
+            assert_eq!(rule_count(cx), 13, "asks before deleting");
+            // A double-click on "Clear All" must land on Cancel.
+            let cancel = window.find("tray-cancel-clear-rules").bounds();
+            assert!(cancel.contains(&clear_all.center()));
+            window.click("tray-cancel-clear-rules", cx);
+            assert_eq!(rule_count(cx), 13);
+
+            window.click("tray-reset-rules", cx);
+            window.click("tray-confirm-clear-rules", cx);
+            assert_eq!(rule_count(cx), 0);
+        })
+        .unwrap();
     }
 
     #[test]

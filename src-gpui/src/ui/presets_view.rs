@@ -12,10 +12,13 @@ use crate::saved_presets::{
     compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key,
     preset_badge_and_accent, SavedPreset,
 };
-use crate::state::{preset_short_name, PresetMeta, PRESETS};
+use crate::state::{PresetMeta, PRESETS};
 
 use super::game_icons::{game_icon_for_preset, render_game_icon};
-use super::{motion, palette, MoondropAppView, NavTab};
+use super::{
+    motion, page_slot, palette, render_list_box, render_sliding_segmented_control, MoondropAppView,
+    NavTab, PresetsSection, ScrollTarget, SegmentedOption, SegmentedTone,
+};
 
 /// Quick-set DAC global gain values (dB) matching the MOONDROP Hub quick buttons.
 pub const QUICK_GAIN_PRESETS_DB: [f32; 4] = [-12.0, -6.0, -3.0, 0.0];
@@ -159,7 +162,19 @@ pub fn render_presets_view(
 
     let filtered_hw: Vec<&PresetMeta> = PRESETS
         .iter()
-        .filter(|m| preset_meta_matches_query(m, &search_query))
+        .filter(|m| {
+            // Match the names the user actually sees as well as the English originals.
+            preset_meta_matches_query(m, &search_query)
+                || [
+                    s.hw_title(m.index, m.title),
+                    s.hw_subtitle(m.index, m.subtitle),
+                ]
+                .iter()
+                .any(|t| {
+                    t.to_lowercase()
+                        .contains(&search_query.trim().to_lowercase())
+                })
+        })
         .collect();
     let filtered_official: Vec<&SavedPreset> = view
         .official_presets
@@ -175,14 +190,14 @@ pub fn render_presets_view(
     let total_catalog = PRESETS.len() + view.official_presets.len() + view.saved_presets.len();
     let total_matches = filtered_hw.len() + filtered_official.len() + filtered_saved.len();
     let no_search_matches = has_query && total_matches == 0;
+    let section = view.presets_section;
+    // Searching looks through every section at once.
+    let shows = |target: PresetsSection| has_query || section == target;
 
-    div()
-        .w_full()
+    page_slot()
         .px(px(24.0))
-        .py(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(20.0))
+        .py(px(16.0))
+        .gap(px(14.0))
         // Row 1: Page Title + Instant Search Bar
         .child(render_presets_header_row(
             view,
@@ -215,7 +230,7 @@ pub fn render_presets_view(
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette::TEXT_PRIMARY))
-                            .child(format!("No presets match \"{}\"", search_query.trim())),
+                            .child(view.language.no_presets_match(search_query.trim())),
                     )
                     .child(
                         div()
@@ -234,55 +249,122 @@ pub fn render_presets_view(
                     ),
             )
         })
-        // Section 1: Pinned Favourites (frameless header + calm empty hint or capsule tiles)
         .when(!has_query, |col| {
-            col.child(render_favorites_section(
-                view,
-                connected,
-                active_eq_index,
-                busy,
+            col.child(render_presets_section_tabs(view, section, cx))
+        })
+        .when(!no_search_matches, |col| {
+            let sections = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                // Section 1: Pinned Favourites (frameless header + calm empty hint or capsule tiles)
+                .when(!has_query && section == PresetsSection::Main, |col| {
+                    col.child(render_favorites_section(
+                        view,
+                        connected,
+                        active_eq_index,
+                        busy,
+                        cx,
+                    ))
+                })
+                // Section 2: Hardware Modes (3-column horizontal capsule tiles)
+                .when(
+                    !filtered_hw.is_empty() && shows(PresetsSection::Main),
+                    |col| {
+                        col.child(render_hardware_modes_section(
+                            view,
+                            &filtered_hw,
+                            has_query,
+                            filter_gen,
+                            connected,
+                            active_eq_index,
+                            busy,
+                            cx,
+                        ))
+                    },
+                )
+                // Section 3: Official Game Tunings (12 offline, 3-column horizontal capsule tiles)
+                .when(
+                    !filtered_official.is_empty() && shows(PresetsSection::Official),
+                    |col| {
+                        col.child(render_official_game_presets_section(
+                            view,
+                            &filtered_official,
+                            has_query,
+                            filter_gen,
+                            connected,
+                            active_eq_index,
+                            busy,
+                            cx,
+                        ))
+                    },
+                )
+                // Section 4: Saved Website Presets
+                .when(
+                    shows(PresetsSection::Saved) && !(has_query && filtered_saved.is_empty()),
+                    |col| {
+                        col.child(render_saved_presets_section(
+                            view,
+                            &filtered_saved,
+                            has_query,
+                            filter_gen,
+                            connected,
+                            active_eq_index,
+                            busy,
+                            cx,
+                        ))
+                    },
+                );
+            col.child(render_list_box(
+                "presets-list",
+                ScrollTarget::PageList,
+                &view.page_list_scroll_handle,
+                palette::BG_PANEL,
+                palette::BG_APP,
+                sections,
                 cx,
             ))
         })
-        // Section 2: Hardware Modes (3-column horizontal capsule tiles)
-        .when(!filtered_hw.is_empty(), |col| {
-            col.child(render_hardware_modes_section(
-                view,
-                &filtered_hw,
-                has_query,
-                filter_gen,
-                connected,
-                active_eq_index,
-                busy,
-                cx,
-            ))
+}
+
+fn render_presets_section_tabs(
+    view: &MoondropAppView,
+    selected: PresetsSection,
+    cx: &mut Context<MoondropAppView>,
+) -> impl IntoElement {
+    let lang = view.language;
+    let options = PresetsSection::ALL
+        .into_iter()
+        .map(|section| SegmentedOption {
+            id: SharedString::from(format!("presets-section-{section:?}")),
+            label: SharedString::from(match section {
+                PresetsSection::Main => lang.presets_section_main().to_string(),
+                PresetsSection::Official => format!(
+                    "{} {}",
+                    lang.presets_section_official(),
+                    view.official_presets.len()
+                ),
+                PresetsSection::Saved => format!(
+                    "{} {}",
+                    lang.presets_section_saved(),
+                    view.saved_presets.len()
+                ),
+            }),
+            disabled: false,
+            on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                this.set_presets_section(section, cx);
+            })),
         })
-        // Section 3: Official Game Tunings (12 offline, 3-column horizontal capsule tiles)
-        .when(!filtered_official.is_empty(), |col| {
-            col.child(render_official_game_presets_section(
-                view,
-                &filtered_official,
-                has_query,
-                filter_gen,
-                connected,
-                active_eq_index,
-                busy,
-                cx,
-            ))
-        })
-        // Section 4: Saved Website Presets
-        .when(!has_query || !filtered_saved.is_empty(), |col| {
-            col.child(render_saved_presets_section(
-                view,
-                &filtered_saved,
-                has_query,
-                filter_gen,
-                connected,
-                active_eq_index,
-                busy,
-                cx,
-            ))
-        })
+        .collect();
+    div().flex().child(render_sliding_segmented_control(
+        "presets-section-seg",
+        PresetsSection::ALL.iter().position(|&s| s == selected),
+        128.0,
+        false,
+        SegmentedTone::Cyan,
+        options,
+    ))
 }
 
 fn render_presets_header_row(
@@ -398,14 +480,14 @@ fn render_summary_stat_cards(
                 .as_deref()
                 .and_then(|id| view.saved_preset_title(id))
                 .map(compact_preset_title)
-                .unwrap_or_else(|| "Custom PEQ".to_string());
+                .unwrap_or_else(|| view.language.preset_short_name(RAYS_PEQ_INDEX).to_string());
             (name, s.custom_peq_slot_meta.to_string())
         } else {
             let name = PRESETS
                 .iter()
                 .find(|p| p.index == active_eq_index)
                 .map(|p| s.hw_title(p.index, p.title).to_string())
-                .unwrap_or_else(|| preset_short_name(active_eq_index).to_string());
+                .unwrap_or_else(|| view.language.preset_short_name(active_eq_index).to_string());
             (name, s.onboard_hardware.to_string())
         }
     } else {
@@ -424,7 +506,7 @@ fn render_summary_stat_cards(
         .clone()
         .or_else(|| view.game_status.detected_exe.clone());
     let game_meta = if let Some(game) = detected_game {
-        (format!("Live · {game}"), true)
+        (view.language.game_live_named(&game), true)
     } else if view.game_status.enabled {
         (s.monitoring_active.to_string(), false)
     } else {
@@ -443,7 +525,8 @@ fn render_summary_stat_cards(
                 .flex_1()
                 .flex_basis(px(0.0))
                 .min_w_0()
-                .p(px(16.0))
+                .px(px(14.0))
+                .py(px(10.0))
                 .rounded(px(10.0))
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
@@ -459,7 +542,7 @@ fn render_summary_stat_cards(
                 }))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -471,7 +554,7 @@ fn render_summary_stat_cards(
                     let eq_val = div()
                         .relative()
                         .truncate()
-                        .text_size(px(20.0))
+                        .text_size(px(16.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if connected {
                             rgb(palette::TEXT_PRIMARY)
@@ -509,14 +592,15 @@ fn render_summary_stat_cards(
                 .flex_1()
                 .flex_basis(px(0.0))
                 .min_w_0()
-                .p(px(16.0))
+                .px(px(14.0))
+                .py(px(10.0))
                 .rounded(px(10.0))
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
                 .border_color(rgb(palette::BORDER))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -527,7 +611,7 @@ fn render_summary_stat_cards(
                 .child({
                     let readout = div()
                         .whitespace_nowrap()
-                        .text_size(px(22.0))
+                        .text_size(px(16.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if connected {
                             rgb(palette::TEXT_PRIMARY)
@@ -568,7 +652,8 @@ fn render_summary_stat_cards(
                 .flex_1()
                 .flex_basis(px(0.0))
                 .min_w_0()
-                .p(px(16.0))
+                .px(px(14.0))
+                .py(px(10.0))
                 .rounded(px(10.0))
                 .bg(rgb(palette::BG_TILE))
                 .border_1()
@@ -584,7 +669,7 @@ fn render_summary_stat_cards(
                 }))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -600,7 +685,7 @@ fn render_summary_stat_cards(
                         .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(22.0))
+                                .text_size(px(16.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette::TEXT_PRIMARY))
                                 .child(format!("{enabled_rules}")),
@@ -1021,7 +1106,7 @@ fn render_favorites_section(
                 let is_active = connected && active_eq_index == meta.index;
                 let active_target = if is_active { 1.0_f32 } else { 0.0_f32 };
                 let key_clone = fav_key.clone();
-                let title_clone = meta.title.to_string();
+                let title_clone = s.hw_title(meta.index, meta.title).to_string();
 
                 let tile = div()
                     .id(SharedString::from(format!("fav-card-{fav_key}")))
@@ -1664,7 +1749,11 @@ fn render_saved_presets_section(
                                 .truncate()
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette::TEXT_MUTED))
-                                .child(format!("{} · {}", preset.source, preset.author)),
+                                .child(format!(
+                                    "{} · {}",
+                                    view.language.preset_source_label(&preset.source),
+                                    preset.author
+                                )),
                         ),
                 )
                 .child(

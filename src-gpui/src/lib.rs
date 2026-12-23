@@ -6,6 +6,7 @@ pub mod game_detector;
 pub mod hid;
 pub mod i18n;
 pub mod icon;
+pub mod messages;
 pub mod paths;
 pub mod peq;
 pub mod saved_presets;

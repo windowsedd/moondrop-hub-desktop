@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::game_detector::{normalize_exe_name, GameRule};
+use crate::i18n::Language;
 use crate::peq::{default_flat_bands, PeqBand, RAYS_PEQ_BAND_COUNT};
 use crate::saved_presets::{
     find_official_game_preset, parse_hardware_favorite_key, AppPreferences, SavedPreset,
@@ -97,48 +98,58 @@ pub struct BackupImportSummary {
 }
 
 impl BackupImportSummary {
-    pub fn format_toast(&self, action: &str) -> String {
+    /// Localized toast summarizing what was exported (`imported = false`) or imported.
+    pub fn format_toast(&self, lang: Language, imported: bool) -> String {
+        let (favs, saved, rules) = (
+            self.favourites_count,
+            self.saved_presets_count,
+            self.game_mappings_count,
+        );
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
         let mut parts = Vec::new();
-        if self.favourites_count > 0 {
-            parts.push(format!(
-                "{} {}",
-                self.favourites_count,
-                if self.favourites_count == 1 {
-                    "favourite"
-                } else {
-                    "favourites"
-                }
-            ));
+        if favs > 0 {
+            parts.push(match lang {
+                Language::En => format!("{favs} favourite{}", plural(favs)),
+                Language::ZhHans => format!("{favs} 个收藏"),
+                Language::ZhHant => format!("{favs} 個收藏"),
+                Language::Ja => format!("お気に入り {favs} 件"),
+            });
         }
-        if self.saved_presets_count > 0 {
-            parts.push(format!(
-                "{} {}",
-                self.saved_presets_count,
-                if self.saved_presets_count == 1 {
-                    "preset"
-                } else {
-                    "presets"
-                }
-            ));
+        if saved > 0 {
+            parts.push(match lang {
+                Language::En => format!("{saved} preset{}", plural(saved)),
+                Language::ZhHans => format!("{saved} 个预设"),
+                Language::ZhHant => format!("{saved} 個預設"),
+                Language::Ja => format!("プリセット {saved} 件"),
+            });
         }
-        if self.game_mappings_count > 0 {
-            parts.push(format!(
-                "{} {}",
-                self.game_mappings_count,
-                if self.game_mappings_count == 1 {
-                    "game rule"
-                } else {
-                    "game rules"
-                }
-            ));
+        if rules > 0 {
+            parts.push(match lang {
+                Language::En => format!("{rules} game rule{}", plural(rules)),
+                Language::ZhHans => format!("{rules} 条游戏规则"),
+                Language::ZhHant => format!("{rules} 條遊戲規則"),
+                Language::Ja => format!("ゲームルール {rules} 件"),
+            });
         }
         if self.restored_peq.is_some() {
-            parts.push("Custom EQ".to_string());
+            parts.push(lang.strings().nav_peq.to_string());
         }
+        let action = match (lang, imported) {
+            (Language::En, false) => "Exported backup",
+            (Language::En, true) => "Imported backup",
+            (Language::ZhHans, false) => "已导出备份",
+            (Language::ZhHans, true) => "已导入备份",
+            (Language::ZhHant, false) => "已匯出備份",
+            (Language::ZhHant, true) => "已匯入備份",
+            (Language::Ja, false) => "バックアップを書き出しました",
+            (Language::Ja, true) => "バックアップを読み込みました",
+        };
         if parts.is_empty() {
-            format!("{action} backup")
-        } else {
-            format!("{action} backup ({})", parts.join(", "))
+            return action.to_string();
+        }
+        match lang {
+            Language::En => format!("{action} ({})", parts.join(", ")),
+            _ => format!("{action}（{}）", parts.join("、")),
         }
     }
 }
@@ -385,8 +396,12 @@ mod tests {
             restored_peq: Some((default_flat_bands(), 0.0)),
         };
         assert_eq!(
-            s.format_toast("Exported"),
+            s.format_toast(Language::En, false),
             "Exported backup (12 favourites, 4 presets, 1 game rule, Custom EQ)"
+        );
+        assert_eq!(
+            s.format_toast(Language::ZhHant, true),
+            "已匯入備份（12 個收藏、4 個預設、1 條遊戲規則、自訂 EQ）"
         );
     }
 }

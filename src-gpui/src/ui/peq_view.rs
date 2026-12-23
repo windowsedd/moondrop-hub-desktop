@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
@@ -19,7 +20,7 @@ use crate::peq::{
 
 use super::presets_view::format_db;
 use super::{
-    motion, palette, render_sliding_segmented_control, MoondropAppView, SegmentedOption,
+    motion, page_slot, palette, render_sliding_segmented_control, MoondropAppView, SegmentedOption,
     SegmentedTone,
 };
 
@@ -559,12 +560,9 @@ pub fn render_peq_view(
         )
     };
 
-    div()
-        .w_full()
+    page_slot()
         .px(px(18.0))
         .py(px(10.0))
-        .flex()
-        .flex_col()
         .gap(px(7.0))
         // Top Pro Toolbar (A/B Compare + Undo/Redo + AutoEQ / APO / Flash)
         .child(
@@ -677,45 +675,7 @@ pub fn render_peq_view(
                                     this.run_auto_eq_to_target(window, cx);
                                 })),
                         )
-                        .child(
-                            Button::new("peq-import-apo")
-                                .secondary()
-                                .xsmall()
-                                .disabled(busy || comparing_flat)
-                                .label(s.peq_import_apo)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.import_peq_apo_from_clipboard(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("peq-export-apo")
-                                .secondary()
-                                .xsmall()
-                                .label(s.peq_export_apo)
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.export_peq_apo_to_clipboard(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("peq-read-device")
-                                .secondary()
-                                .xsmall()
-                                .disabled(!connected || busy)
-                                .label(s.peq_read)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.read_peq_from_device(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("peq-reset-flat")
-                                .ghost()
-                                .xsmall()
-                                .disabled(busy || comparing_flat)
-                                .label(s.peq_reset)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.reset_peq_flat(window, cx);
-                                })),
-                        )
+                        .child(render_more_menu(view, cx))
                         .child(
                             Button::new("peq-apply-flash")
                                 .primary()
@@ -740,6 +700,54 @@ pub fn render_peq_view(
         .child(render_vertical_eq_console(view, bands, busy, cx))
         // 3. Pre-Gain + Save Custom Preset Card
         .child(render_pre_gain_and_save_card(view, busy, pre_gain_db, cx))
+}
+
+/// Less frequent EQ commands, kept out of the toolbar so it stays on one line.
+fn render_more_menu(view: &MoondropAppView, cx: &mut Context<MoondropAppView>) -> impl IntoElement {
+    type Command = fn(&mut MoondropAppView, &mut Window, &mut Context<MoondropAppView>);
+    let lang = view.language;
+    let busy = view.busy;
+    let comparing_flat = view.peq_ab.is_comparing_flat();
+    let commands: [(&'static str, bool, Command); 4] = [
+        (
+            lang.peq_menu_read(),
+            !view.device_status.connected || busy,
+            |this, window, cx| this.read_peq_from_device(window, cx),
+        ),
+        (
+            lang.peq_menu_import(),
+            busy || comparing_flat,
+            |this, window, cx| this.import_peq_apo_from_clipboard(window, cx),
+        ),
+        (lang.peq_menu_export(), false, |this, _window, cx| {
+            this.export_peq_apo_to_clipboard(cx)
+        }),
+        (
+            lang.peq_menu_reset(),
+            busy || comparing_flat,
+            |this, window, cx| this.reset_peq_flat(window, cx),
+        ),
+    ];
+    let weak = cx.weak_entity();
+    Button::new("peq-more")
+        .secondary()
+        .xsmall()
+        .label(lang.peq_more())
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _window, _cx| {
+            for (index, (label, disabled, run)) in commands.into_iter().enumerate() {
+                let weak = weak.clone();
+                if index == commands.len() - 1 {
+                    menu = menu.separator();
+                }
+                menu = menu.item(PopupMenuItem::new(label).disabled(disabled).on_click(
+                    move |_ev, window, cx| {
+                        let _ = weak.update(cx, |this, cx| run(this, window, cx));
+                    },
+                ));
+            }
+            menu
+        })
 }
 
 fn legend_toggle_pill(
@@ -879,6 +887,9 @@ fn render_response_curve_card(
 
     div()
         .w_full()
+        // The chart takes whatever height the controls leave.
+        .flex_grow_1()
+        .flex_shrink_0()
         .px(px(14.0))
         .py(px(10.0))
         .rounded(px(10.0))
@@ -1101,10 +1112,12 @@ fn render_response_curve_card(
                     )
                 }),
         )
-        // Row 3: Interactive Draggable Plot Canvas (244px tall)
+        // Row 3: Interactive Draggable Plot Canvas (fills the remaining height)
         .child(
             div()
                 .w_full()
+                .flex_grow_1()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
@@ -1112,7 +1125,8 @@ fn render_response_curve_card(
                     // Left dB axis labels
                     div()
                         .w(px(44.0))
-                        .h(px(140.0))
+                        // Clears the frequency labels under the chart.
+                        .pb(px(19.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
@@ -1143,7 +1157,8 @@ fn render_response_curve_card(
                                 .id("peq-interactive-chart")
                                 .relative()
                                 .w_full()
-                                .h(px(140.0))
+                                .flex_1()
+                                .min_h(px(96.0))
                                 .rounded(px(8.0))
                                 .bg(rgb(palette::BG_APP))
                                 .border_1()
