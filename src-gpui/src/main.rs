@@ -23,6 +23,7 @@ use moondrop_hub_gpui::ui::tray_popover::{
     POPOVER_HEIGHT, POPOVER_WIDTH,
 };
 use moondrop_hub_gpui::ui::MoondropAppView;
+use moondrop_hub_gpui::{paths, single_instance};
 
 const MAIN_WINDOW_TITLE: &str = "MOONDROP Hub Desktop";
 const MAIN_WINDOW_WIDTH: f32 = 1080.0;
@@ -350,6 +351,11 @@ fn quit_application(
 fn main() {
     let start_minimized = autostart::has_minimized_arg(std::env::args());
 
+    let data_dir = paths::app_data_dir().unwrap_or_default();
+    let Some(instance) = single_instance::acquire(&data_dir, !start_minimized) else {
+        return;
+    };
+
     let backend = match AppBackend::new(start_minimized) {
         Ok(b) => Arc::new(b),
         Err(err) => {
@@ -500,6 +506,18 @@ fn main() {
                     if poll_backend.is_quit_requested() {
                         quit_application(&poll_coord, &poll_tray, &poll_running, cx);
                         return false;
+                    }
+
+                    // The app was started again: show the window of this copy instead.
+                    if instance.take_show_request() {
+                        close_popover_window(&poll_coord, cx);
+                        open_or_focus_main_window(
+                            poll_coord.clone(),
+                            poll_backend.clone(),
+                            poll_icon_tx.clone(),
+                            poll_backup_tx.clone(),
+                            cx,
+                        );
                     }
 
                     // 1. Drain live tray icon updates sent by Settings view or Tray Icon tab.

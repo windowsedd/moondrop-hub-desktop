@@ -10,6 +10,7 @@ pub mod messages;
 pub mod paths;
 pub mod peq;
 pub mod saved_presets;
+pub mod single_instance;
 pub mod state;
 pub mod tray;
 pub mod ui;
