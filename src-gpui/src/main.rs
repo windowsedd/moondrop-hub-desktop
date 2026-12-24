@@ -120,13 +120,15 @@ fn open_or_focus_main_window(
 
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
-            MoondropAppView::new(
+            let mut view = MoondropAppView::new(
                 backend,
                 Some(tray_icon_tx),
                 Some(open_backup_webview_tx),
                 window,
                 cx,
-            )
+            );
+            view.start_auto_update_check(window, cx);
+            view
         })
     });
 
@@ -395,6 +397,8 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::apply_dark_theme(cx);
+            ui::load_fonts(cx);
+            ui::apply_font(backend.preferences().font, backend.language(), cx);
             ui::apply_animations_preference(backend.is_animations_enabled(), cx);
 
             let initial_icon = backend.load_tray_icon();
@@ -489,6 +493,12 @@ fn main() {
 
                 let keep_going = cx.update(|cx| {
                     if poll_coord.borrow().quitting {
+                        return false;
+                    }
+
+                    // 0. An update is waiting for the app to close.
+                    if poll_backend.is_quit_requested() {
+                        quit_application(&poll_coord, &poll_tray, &poll_running, cx);
                         return false;
                     }
 

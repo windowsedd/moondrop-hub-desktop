@@ -23,7 +23,7 @@ use crate::paths::{app_data_dir, APP_DATA_FOLDER};
 use crate::peq::{calculate_auto_pre_gain_db, PeqBand, RAYS_PEQ_INDEX};
 use crate::saved_presets::{
     find_official_game_preset, load_saved_presets_from, normalize_game_poll_interval_secs,
-    official_game_presets, save_saved_presets_to, AppPreferences, DefaultTab, SavedPreset,
+    official_game_presets, save_saved_presets_to, AppFont, AppPreferences, DefaultTab, SavedPreset,
     SavedPresetsStore,
 };
 
@@ -107,6 +107,7 @@ pub struct AppBackend {
     game_poll_interval_secs: AtomicU64,
     last_game_switch: Mutex<Option<GameSwitchEvent>>,
     data_dir: Option<PathBuf>,
+    quit_requested: AtomicBool,
 }
 
 impl AppBackend {
@@ -138,7 +139,17 @@ impl AppBackend {
             game_poll_interval_secs: AtomicU64::new(poll_secs),
             last_game_switch: Mutex::new(None),
             data_dir,
+            quit_requested: AtomicBool::new(false),
         }
+    }
+
+    /// Asks the main loop to shut the app down cleanly, e.g. so an update can replace it.
+    pub fn request_quit(&self) {
+        self.quit_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_quit_requested(&self) -> bool {
+        self.quit_requested.load(Ordering::Relaxed)
     }
 
     /// Returns the active configuration directory path (`%APPDATA%\com.moondroplab.hub\`).
@@ -386,6 +397,17 @@ impl AppBackend {
             .unwrap_or_default()
     }
 
+    /// Reorders the favourites; see [`SavedPresetsStore::move_favorite`].
+    pub fn move_favorite(&self, key: &str, target: &str) -> Vec<String> {
+        let Ok(mut store) = self.saved_presets.lock() else {
+            return Vec::new();
+        };
+        if store.move_favorite(key, target) {
+            self.persist_saved_presets(&store);
+        }
+        store.favorites.clone()
+    }
+
     pub fn toggle_favorite(&self, key: &str) -> Result<(Vec<String>, bool), HidError> {
         let mut store = self
             .saved_presets
@@ -470,6 +492,20 @@ impl AppBackend {
             .lock()
             .map(|s| s.preferences.animations_enabled)
             .unwrap_or(true)
+    }
+
+    pub fn set_font(&self, font: AppFont) {
+        if let Ok(mut store) = self.saved_presets.lock() {
+            store.preferences.font = font;
+            self.persist_saved_presets(&store);
+        }
+    }
+
+    pub fn set_auto_update_check(&self, enabled: bool) {
+        if let Ok(mut store) = self.saved_presets.lock() {
+            store.preferences.auto_update_check = enabled;
+            self.persist_saved_presets(&store);
+        }
     }
 
     pub fn set_animations_enabled(&self, enabled: bool) -> bool {

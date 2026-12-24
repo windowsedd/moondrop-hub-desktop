@@ -13,3 +13,4 @@ pub mod saved_presets;
 pub mod state;
 pub mod tray;
 pub mod ui;
+pub mod updater;

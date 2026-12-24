@@ -1,7 +1,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, rgba, size, Bounds, Context,
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -10,12 +10,13 @@ use gpui_kit::{
 
 use crate::i18n::Language;
 use crate::icon::{IconGlyph, IconShape, RgbaImage};
-use crate::saved_presets::{DefaultTab, GAME_POLL_INTERVAL_OPTIONS};
+use crate::saved_presets::{AppFont, DefaultTab, GAME_POLL_INTERVAL_OPTIONS};
+use crate::updater;
 
 use super::presets_view::format_vid_pid;
 use super::{
     nav_tab_for_default, page_slot, palette, render_sliding_segmented_control, MoondropAppView,
-    SegmentedOption, SegmentedTone, SettingsSection,
+    SegmentedOption, SegmentedTone, SettingsSection, UpdateState,
 };
 
 /// Maximum character count allowed in the custom tray icon badge text.
@@ -89,7 +90,7 @@ fn section_card(title: &'static str, subtitle: impl Into<SharedString>) -> gpui_
 }
 
 fn setting_row(
-    title: &'static str,
+    title: impl Into<SharedString>,
     desc: impl Into<SharedString>,
     control: impl IntoElement,
 ) -> impl IntoElement {
@@ -118,7 +119,7 @@ fn setting_row(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette::TEXT_PRIMARY))
-                        .child(title),
+                        .child(title.into()),
                 )
                 .child(
                     div()
@@ -128,6 +129,69 @@ fn setting_row(
                 ),
         )
         .child(div().flex_shrink_0().child(control))
+}
+
+/// Update status with the one action that makes sense right now, plus the automatic check.
+fn render_updates_card(
+    view: &MoondropAppView,
+    cx: &mut Context<MoondropAppView>,
+) -> impl IntoElement {
+    let lang = view.language;
+    let status = match &view.update {
+        UpdateState::Idle => lang.update_not_checked().to_string(),
+        UpdateState::Checking => lang.update_checking().to_string(),
+        UpdateState::UpToDate => lang.update_up_to_date(updater::CURRENT_VERSION),
+        UpdateState::Available(release) => lang.update_available(&release.version),
+        UpdateState::Downloading { received, total } => {
+            let received = received.load(std::sync::atomic::Ordering::Relaxed);
+            lang.update_downloading(received * 100 / (*total).max(1))
+        }
+        UpdateState::Installing => lang.update_starting_installer().to_string(),
+        UpdateState::Failed(err) => lang.update_failed(err),
+    };
+    let button = Button::new("settings-update-action").small();
+    let action = match &view.update {
+        UpdateState::Available(release) => match release.installer.clone() {
+            Some(installer) if updater::is_installed_copy() => button
+                .primary()
+                .label(lang.update_btn_install())
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.install_update(installer.clone(), window, cx);
+                })),
+            // A portable copy, or a release without an installer we can verify.
+            _ => button
+                .primary()
+                .label(lang.update_btn_page())
+                .on_click(|_ev, _window, cx| cx.open_url(updater::DOWNLOAD_PAGE)),
+        },
+        state => button
+            .secondary()
+            .loading(state.is_busy())
+            .disabled(state.is_busy())
+            .label(lang.update_btn_check())
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.check_for_updates(false, window, cx);
+            })),
+    };
+    section_card(lang.update_title(), lang.update_idle())
+        .child(setting_row(
+            status,
+            format!(
+                "{} {}",
+                lang.strings().about_app_version,
+                updater::CURRENT_VERSION
+            ),
+            action,
+        ))
+        .child(setting_row(
+            lang.update_auto_title(),
+            lang.update_auto_desc(),
+            Switch::new("settings-auto-update-switch")
+                .checked(view.auto_update_check)
+                .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                    this.set_auto_update_check(*checked, cx);
+                })),
+        ))
 }
 
 fn about_meta_row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
@@ -209,6 +273,21 @@ pub fn render_settings_view(
             disabled: false,
             on_click: Box::new(cx.listener(move |this, _ev, window, cx| {
                 this.set_language(lang, window, cx);
+            })),
+        })
+        .collect();
+
+    let font_options: Vec<SegmentedOption> = AppFont::ALL
+        .into_iter()
+        .map(|font| SegmentedOption {
+            id: SharedString::from(format!("settings-font-{font:?}")),
+            label: SharedString::from(match font {
+                AppFont::Cute => active_lang.settings_font_cute(),
+                AppFont::System => active_lang.settings_font_system(),
+            }),
+            disabled: false,
+            on_click: Box::new(cx.listener(move |this, _ev, _window, cx| {
+                this.set_font(font, cx);
             })),
         })
         .collect();
@@ -361,6 +440,18 @@ pub fn render_settings_view(
                         false,
                         SegmentedTone::Cyan,
                         lang_options,
+                    ),
+                ))
+                .child(setting_row(
+                    active_lang.settings_font_title(),
+                    active_lang.settings_font_desc(),
+                    render_sliding_segmented_control(
+                        "settings-font-seg",
+                        AppFont::ALL.iter().position(|&f| f == view.font),
+                        74.0,
+                        false,
+                        SegmentedTone::Cyan,
+                        font_options,
                     ),
                 ))
                 .child(setting_row(
@@ -765,7 +856,7 @@ pub fn render_settings_view(
         })
         // 6. Device & About Card
         .when(section == SettingsSection::About, |page| {
-            page.child(
+            page.child(render_updates_card(view, cx)).child(
                 section_card(s.settings_about_title, s.settings_about_desc).child(
                     div()
                         .w_full()

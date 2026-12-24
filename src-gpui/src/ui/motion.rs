@@ -10,6 +10,9 @@ pub const DURATION_MICRO: Duration = Duration::from_millis(150);
 /// Popover open, tab content switch, and PEQ response curve morph.
 pub const DURATION_POPOVER: Duration = Duration::from_millis(180);
 
+/// Popover close: the same path back, about 25% faster.
+pub const DURATION_POPOVER_EXIT: Duration = Duration::from_millis(135);
+
 /// In-place drawer/panel reveal, status pill entrance, and active-game badge.
 pub const DURATION_PANEL: Duration = Duration::from_millis(200);
 

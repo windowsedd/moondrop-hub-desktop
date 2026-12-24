@@ -29,12 +29,14 @@ fn main() {
     // Resource ID 1 is loaded automatically by gpui_platform_windows::platform::load_icon()
     // for window titlebar, taskbar, Alt+Tab, and Windows File Explorer exe icon.
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let version_commas = version.replace('.', ",");
     let rc_content = format!(
         r#"1 ICON "{ico_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 2,0,0,0
-PRODUCTVERSION 2,0,0,0
+FILEVERSION {version_commas},0
+PRODUCTVERSION {version_commas},0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -47,11 +49,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "MOONDROP Hub Desktop\0"
       VALUE "FileDescription", "MOONDROP Hub Desktop\0"
-      VALUE "FileVersion", "2.0.0.0\0"
+      VALUE "FileVersion", "{version}.0\0"
       VALUE "InternalName", "moondrop-hub.exe\0"
       VALUE "OriginalFilename", "moondrop-hub.exe\0"
       VALUE "ProductName", "MOONDROP Hub Desktop\0"
-      VALUE "ProductVersion", "2.0.0\0"
+      VALUE "ProductVersion", "{version}\0"
     END
   END
   BLOCK "VarFileInfo"

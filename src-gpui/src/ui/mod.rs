@@ -1,4 +1,5 @@
 pub mod community_view;
+pub(crate) mod eq_dropdown;
 pub mod game_icons;
 pub mod game_mode_view;
 pub mod hub_webview;
@@ -11,6 +12,7 @@ pub mod tray_popover;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,9 +22,10 @@ use gpui_kit::base::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode};
 use gpui_kit::{
     canvas, div, point, prelude::FluentBuilder as _, px, rgb, rgba, Animation, AnimationExt as _,
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
@@ -50,12 +53,14 @@ use crate::peq::{
     RAYS_PEQ_INDEX,
 };
 use crate::saved_presets::{
-    compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key, DefaultTab,
+    compact_preset_title, hardware_favorite_key, parse_hardware_favorite_key, AppFont, DefaultTab,
     SavedPreset,
 };
 use crate::state::{AppBackend, PRESETS};
+use crate::updater;
 
 use self::community_view::COMMUNITY_PAGE_SIZE;
+use self::eq_dropdown::{render_eq_icon, EqChoice};
 
 use self::game_mode_view::derive_display_name;
 use self::peq_view::{
@@ -153,6 +158,36 @@ pub fn apply_dark_theme(cx: &mut App) {
         theme.radius = px(8.0);
         theme.radius_lg = px(12.0);
     });
+}
+
+/// Registers the bundled fonts. Call once at startup, before [`apply_font`].
+pub fn load_fonts(cx: &mut App) {
+    let fonts: [&'static [u8]; 2] = [
+        include_bytes!("../../assets/fonts/Huninn-Regular.ttf"),
+        include_bytes!("../../assets/fonts/ChillRoundF.ttf"),
+    ];
+    if let Err(err) = cx
+        .text_system()
+        .add_fonts(fonts.into_iter().map(std::borrow::Cow::Borrowed).collect())
+    {
+        eprintln!("Warning: bundled fonts unavailable: {err}");
+    }
+}
+
+fn font_family_for(font: AppFont, language: Language) -> &'static str {
+    match (font, language) {
+        (AppFont::System, _) => ".SystemUIFont",
+        // Huninn lacks about a quarter of the common simplified characters.
+        (AppFont::Cute, Language::ZhHans) => "ChillRoundF",
+        (AppFont::Cute, _) => "Huninn",
+    }
+}
+
+/// Switches every window to the chosen interface font.
+pub fn apply_font(font: AppFont, language: Language, cx: &mut App) {
+    let family = font_family_for(font, language);
+    Theme::update(cx, |theme| theme.font_family = family.into());
+    cx.refresh_windows();
 }
 
 /// Applies the user's UX Animations preference into `gpui-base`'s global reduced-motion system.
@@ -367,6 +402,30 @@ pub(crate) enum ScrollTarget {
     QuickAccess,
     GameRules,
     RunningExes,
+}
+
+/// Where the self-update currently stands.
+#[derive(Debug, Clone)]
+pub(crate) enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(updater::Release),
+    Downloading {
+        received: Arc<AtomicU64>,
+        total: u64,
+    },
+    Installing,
+    Failed(String),
+}
+
+impl UpdateState {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Installing
+        )
+    }
 }
 
 /// Section tabs on the Presets page.
@@ -738,6 +797,8 @@ pub struct MoondropAppView {
     pub(crate) peq_drag_settle_band: Option<usize>,
     pub(crate) peq_drag_settle_gen: u64,
     pub(crate) peq_hovered_chart_band: Option<usize>,
+    /// Frequency under the pointer while it is over the response chart.
+    pub(crate) peq_chart_cursor_hz: Option<f64>,
     pub(crate) peq_hover_anim_gen: u64,
     pub(crate) peq_dirty: bool,
     pub(crate) peq_loaded_from_device: bool,
@@ -784,6 +845,9 @@ pub struct MoondropAppView {
     pub(crate) autostart_enabled: bool,
     pub(crate) lightweight_mode: bool,
     pub(crate) animations_enabled: bool,
+    pub(crate) font: AppFont,
+    pub(crate) auto_update_check: bool,
+    pub(crate) update: UpdateState,
     pub(crate) default_tab: DefaultTab,
     pub(crate) auto_pre_gain_enabled: bool,
     pub(crate) game_poll_interval_secs: u64,
@@ -839,6 +903,7 @@ impl MoondropAppView {
         let game_poll_interval_secs = backend.game_poll_interval_secs();
         let game_switch_toast_enabled = prefs.game_switch_toast_enabled;
         apply_animations_preference(animations_enabled, cx);
+        apply_font(prefs.font, language, cx);
         let initial_tab = nav_tab_for_default(default_tab);
         let autostart_enabled = backend.is_autostart_enabled();
         let lightweight_mode = backend.is_lightweight_mode();
@@ -1064,6 +1129,7 @@ impl MoondropAppView {
             peq_drag_settle_band: None,
             peq_drag_settle_gen: 0,
             peq_hovered_chart_band: None,
+            peq_chart_cursor_hz: None,
             peq_hover_anim_gen: 0,
             peq_dirty: false,
             peq_loaded_from_device: false,
@@ -1106,6 +1172,9 @@ impl MoondropAppView {
             autostart_enabled,
             lightweight_mode,
             animations_enabled,
+            font: prefs.font,
+            auto_update_check: prefs.auto_update_check,
+            update: UpdateState::Idle,
             default_tab,
             auto_pre_gain_enabled,
             game_poll_interval_secs,
@@ -1671,6 +1740,9 @@ impl MoondropAppView {
         self.game_poll_interval_secs = self.backend.game_poll_interval_secs();
         self.game_switch_toast_enabled = prefs.game_switch_toast_enabled;
         apply_animations_preference(self.animations_enabled, cx);
+        self.font = prefs.font;
+        self.auto_update_check = prefs.auto_update_check;
+        apply_font(self.font, self.language, cx);
         self.sync_input_placeholders(window, cx);
     }
 
@@ -1684,6 +1756,7 @@ impl MoondropAppView {
             return;
         }
         self.language = self.backend.set_language(lang);
+        apply_font(self.font, self.language, cx);
         self.settings_confirm_reset = false;
         self.sync_input_placeholders(window, cx);
         let s = self.language.strings();
@@ -2557,6 +2630,11 @@ impl MoondropAppView {
         }
         let bounds = self.peq_chart_bounds.get();
         let hovered = peq_view::pick_hovered_chart_band(bounds, event.position, self);
+        let cursor_hz = peq_view::chart_cursor_freq_hz(bounds, event.position.x);
+        if self.peq_chart_cursor_hz != cursor_hz {
+            self.peq_chart_cursor_hz = cursor_hz;
+            cx.notify();
+        }
         if self.peq_hovered_chart_band != hovered {
             self.peq_hovered_chart_band = hovered;
             if hovered.is_some() {
@@ -2567,7 +2645,8 @@ impl MoondropAppView {
     }
 
     pub(crate) fn clear_peq_chart_hover(&mut self, cx: &mut Context<Self>) {
-        if self.peq_hovered_chart_band.take().is_some() {
+        let had_cursor = self.peq_chart_cursor_hz.take().is_some();
+        if self.peq_hovered_chart_band.take().is_some() || had_cursor {
             cx.notify();
         }
     }
@@ -3391,6 +3470,129 @@ impl MoondropAppView {
 
     // --- Settings & Live Tray Icon Editor actions ---
 
+    pub(crate) fn move_favorite(&mut self, key: &str, target: &str, cx: &mut Context<Self>) {
+        self.favorites = self.backend.move_favorite(key, target);
+        cx.notify();
+    }
+
+    pub(crate) fn set_font(&mut self, font: AppFont, cx: &mut Context<Self>) {
+        self.backend.set_font(font);
+        self.font = font;
+        apply_font(font, self.language, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_auto_update_check(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.backend.set_auto_update_check(enabled);
+        self.auto_update_check = enabled;
+        cx.notify();
+    }
+
+    /// Looks for a new version shortly after the window opens, if the user allows it. Stays
+    /// silent unless there is one.
+    pub fn start_auto_update_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.auto_update_check {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.check_for_updates(true, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn check_for_updates(
+        &mut self,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update.is_busy() {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::check() })
+                .await;
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.update = match result {
+                    Ok(Some(release)) => {
+                        if automatic {
+                            let msg = view.language.update_available_toast(&release.version);
+                            view.set_status_message(msg, cx);
+                        }
+                        UpdateState::Available(release)
+                    }
+                    Ok(None) => UpdateState::UpToDate,
+                    // Being offline at startup is not worth an error.
+                    Err(_) if automatic => UpdateState::Idle,
+                    Err(err) => UpdateState::Failed(err),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads and starts the installer, then closes the app so it can be replaced.
+    pub(crate) fn install_update(
+        &mut self,
+        installer: updater::Installer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update.is_busy() {
+            return;
+        }
+        let received = Arc::new(AtomicU64::new(0));
+        self.update = UpdateState::Downloading {
+            received: received.clone(),
+            total: installer.size,
+        };
+        cx.notify();
+
+        // Repaints the percentage while the download runs.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let downloading = this.update(cx, |view, cx| {
+                cx.notify();
+                matches!(view.update, UpdateState::Downloading { .. })
+            });
+            if !downloading.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = updater::download(&installer, &received)?;
+                    updater::launch_installer(&path)
+                })
+                .await;
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.update = match result {
+                    Ok(()) => {
+                        view.backend.request_quit();
+                        UpdateState::Installing
+                    }
+                    Err(err) => UpdateState::Failed(err),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn set_animations_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let actual = self.backend.set_animations_enabled(enabled);
         self.animations_enabled = actual;
@@ -3805,7 +4007,8 @@ impl MoondropAppView {
                             })
                             .active(|st| st.bg(rgb(palette::BG_PANEL)))
                             .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.set_language(current_lang.next(), window, cx);
+                                this.switch_to_tab(NavTab::Settings, window, cx);
+                                this.set_settings_section(SettingsSection::General, cx);
                             }))
                             .child(current_lang.short_code()),
                     )
@@ -3892,52 +4095,57 @@ impl MoondropAppView {
         let busy = self.busy;
         let has_web_hub = self.open_backup_webview_tx.is_some();
 
-        // Gather live auto-game + up to 4 pinned favourites for Quick Access
+        // Gather live auto-game + pinned favourites for Quick Access
         let detected_game = self
             .game_status
             .detected_game_name
             .clone()
             .or_else(|| self.game_status.detected_exe.clone());
-        enum QuickAccessTarget {
-            Hardware(u8),
-            Saved { id: String, title: String },
-        }
         struct QuickAccessItem {
-            label: String,
+            key: String,
+            /// Full title, needed to apply a saved preset and to find its icon.
+            title: String,
+            label: SharedString,
             is_active: bool,
-            target: QuickAccessTarget,
+            target: EqChoice,
         }
 
-        let mut quick_items: Vec<QuickAccessItem> = Vec::new();
-        for fav_key in self.favorites.iter().take(4) {
-            if let Some(hw_idx) = parse_hardware_favorite_key(fav_key) {
-                if let Some(meta) = PRESETS.iter().find(|p| p.index == hw_idx) {
-                    let is_active = connected && active_eq_index == hw_idx;
-                    quick_items.push(QuickAccessItem {
-                        label: s.hw_title(meta.index, meta.title).to_string(),
-                        is_active,
-                        target: QuickAccessTarget::Hardware(hw_idx),
+        let quick_items: Vec<QuickAccessItem> = self
+            .favorites
+            .iter()
+            .filter_map(|key| {
+                if let Some(hw_idx) = parse_hardware_favorite_key(key) {
+                    let meta = PRESETS.iter().find(|p| p.index == hw_idx)?;
+                    let title = s.hw_title(meta.index, meta.title);
+                    return Some(QuickAccessItem {
+                        key: key.clone(),
+                        title: title.to_string(),
+                        label: title.into(),
+                        is_active: connected && active_eq_index == hw_idx,
+                        target: EqChoice::Hardware(hw_idx),
                     });
                 }
-            } else if let Some(preset) = self
-                .saved_presets
-                .iter()
-                .chain(self.official_presets.iter())
-                .find(|p| p.id == *fav_key)
-            {
-                let is_active = connected
-                    && active_eq_index == RAYS_PEQ_INDEX
-                    && active_saved_id == Some(preset.id.as_str());
-                quick_items.push(QuickAccessItem {
-                    label: compact_preset_title(&preset.title),
-                    is_active,
-                    target: QuickAccessTarget::Saved {
-                        id: preset.id.clone(),
-                        title: preset.title.clone(),
-                    },
-                });
-            }
-        }
+                let preset = self
+                    .saved_presets
+                    .iter()
+                    .chain(self.official_presets.iter())
+                    .find(|p| p.id == *key)?;
+                Some(QuickAccessItem {
+                    key: key.clone(),
+                    title: preset.title.clone(),
+                    label: compact_preset_title(&preset.title).into(),
+                    is_active: connected
+                        && active_eq_index == RAYS_PEQ_INDEX
+                        && active_saved_id == Some(preset.id.as_str()),
+                    target: EqChoice::Saved(preset.id.clone()),
+                })
+            })
+            .collect();
+        let quick_keys: Rc<Vec<String>> =
+            Rc::new(quick_items.iter().map(|item| item.key.clone()).collect());
+        // Only worth saying while there is something to reorder and room to say it.
+        let show_reorder_hint = (2..=5).contains(&quick_items.len());
+        let lang = self.language;
         let has_quick_entries = detected_game.is_some() || !quick_items.is_empty();
         let sidebar_open_target = if self.sidebar_collapsed {
             0.0_f32
@@ -4063,14 +4271,16 @@ impl MoondropAppView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(12.0))
+                    .px(px(8.0))
+                    .py(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .w_full()
+                            .pl(px(10.0))
+                            .pr(px(4.0))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -4119,14 +4329,7 @@ impl MoondropAppView {
                                         .text_size(px(11.5))
                                         .text_color(rgb(palette::TEXT_MUTED))
                                         .child(s.quick_access_empty),
-                                )
-                                .when(has_web_hub, |empty| {
-                                    empty.child(render_sidebar_web_hub_button(
-                                        "sidebar-open-web-hub-empty",
-                                        s.open_web_hub,
-                                        cx,
-                                    ))
-                                }),
+                                ),
                         )
                     })
                     .when(has_quick_entries, |col| {
@@ -4185,58 +4388,86 @@ impl MoondropAppView {
                                 )
                             })
                             .children(quick_items.into_iter().enumerate().map(|(idx, item)| {
-                                let is_active = item.is_active;
-                                let label = item.label;
-                                let target = item.target;
+                                let QuickAccessItem {
+                                    key,
+                                    title,
+                                    label,
+                                    is_active,
+                                    target,
+                                } = item;
+                                let icon = render_eq_icon(&target, &title);
+                                let dragged = DraggedFavorite {
+                                    key: key.clone(),
+                                    index: idx,
+                                    label: label.clone(),
+                                };
+                                let drop_key = key.clone();
+                                let menu_keys = quick_keys.clone();
+                                let menu_label = label.to_string();
+                                let weak = cx.weak_entity();
                                 div()
-                                    .id(SharedString::from(format!("sidebar-quick-item-{idx}")))
+                                    .id(SharedString::from(format!("sidebar-quick-{key}")))
                                     .w_full()
-                                    .h(px(30.0))
+                                    .h(px(motion::NAV_ITEM_HEIGHT_PX))
+                                    .flex_shrink_0()
                                     .px(px(8.0))
-                                    .rounded(px(7.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(rgba(0x00000000))
                                     .bg(if is_active {
                                         rgb(palette::BG_NAV_ACTIVE)
                                     } else {
                                         rgba(0x00000000)
                                     })
+                                    .when(!is_active, |el| {
+                                        el.hover(|s| s.bg(rgb(palette::BG_TILE)))
+                                            .active(|s| s.bg(rgb(palette::BG_HOVER)))
+                                    })
                                     .when(connected && !busy, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(rgb(palette::BG_TILE)))
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                                match &target {
-                                                    QuickAccessTarget::Hardware(hw_idx) => {
-                                                        this.apply_preset(*hw_idx, window, cx);
-                                                    }
-                                                    QuickAccessTarget::Saved { id, title } => {
-                                                        this.apply_saved_preset(
-                                                            id.clone(),
-                                                            title.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            move |this, _ev, window, cx| match &target {
+                                                EqChoice::Hardware(hw_idx) => {
+                                                    this.apply_preset(*hw_idx, window, cx);
                                                 }
-                                            }))
+                                                EqChoice::Saved(id) => {
+                                                    this.apply_saved_preset(
+                                                        id.clone(),
+                                                        title.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
                                     })
                                     .when(!connected || busy, |el| el.opacity(0.65))
+                                    .on_drag(dragged, |dragged, _offset, _window, cx| {
+                                        cx.new(|_| dragged.clone())
+                                    })
+                                    // The dragged row takes the highlighted row's place.
+                                    .drag_over::<DraggedFavorite>(move |style, dragged, _, _| {
+                                        match dragged.index.cmp(&idx) {
+                                            std::cmp::Ordering::Equal => style,
+                                            _ => style
+                                                .bg(rgba(palette::ACCENT_SOFT))
+                                                .border_color(rgba(palette::ACCENT_BORDER)),
+                                        }
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |this, dragged: &DraggedFavorite, _window, cx| {
+                                            this.move_favorite(&dragged.key, &drop_key, cx);
+                                        },
+                                    ))
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(
-                                        div().size(px(6.0)).flex_shrink_0().rounded(px(99.0)).bg(
-                                            if is_active {
-                                                rgb(palette::ACCENT)
-                                            } else {
-                                                rgb(palette::TEXT_MUTED)
-                                            },
-                                        ),
-                                    )
+                                    .child(icon)
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(12.0))
+                                            .text_size(px(12.5))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(if is_active {
                                                 rgb(palette::ACCENT)
@@ -4245,7 +4476,52 @@ impl MoondropAppView {
                                             })
                                             .child(label),
                                     )
-                            }));
+                                    .context_menu(move |menu, _window, _cx| {
+                                        let move_item = |label, target: Option<String>| {
+                                            let (weak, key) = (weak.clone(), key.clone());
+                                            PopupMenuItem::new(label)
+                                                .disabled(target.is_none())
+                                                .on_click(move |_ev, _window, cx| {
+                                                    let Some(target) = &target else { return };
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.move_favorite(&key, target, cx);
+                                                    });
+                                                })
+                                        };
+                                        let above = idx
+                                            .checked_sub(1)
+                                            .and_then(|i| menu_keys.get(i).cloned());
+                                        let below = menu_keys.get(idx + 1).cloned();
+                                        let (weak, key) = (weak.clone(), key.clone());
+                                        let label = menu_label.clone();
+                                        menu.item(move_item(lang.favorite_move_up(), above))
+                                            .item(move_item(lang.favorite_move_down(), below))
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(lang.favorite_unpin()).on_click(
+                                                    move |_ev, _window, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.toggle_favorite(
+                                                                key.clone(),
+                                                                label.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                    })
+                            }))
+                            .when(show_reorder_hint, |list| {
+                                list.child(
+                                    div()
+                                        .pt(px(6.0))
+                                        .px(px(8.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette::TEXT_MUTED))
+                                        .child(lang.quick_access_hint()),
+                                )
+                            });
 
                         let quick_scroll_inner = div()
                             .id("sidebar-quick-access-scroll-area")
@@ -4284,21 +4560,6 @@ impl MoondropAppView {
                                 ))
                                 .vertical_scrollbar(&self.quick_access_scroll_handle),
                         )
-                        .when(has_web_hub, |col| {
-                            col.child(
-                                div()
-                                    .pt(px(4.0))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .justify_center()
-                                    .child(render_sidebar_web_hub_button(
-                                        "sidebar-open-web-hub-list",
-                                        s.open_web_hub,
-                                        cx,
-                                    )),
-                            )
-                        })
                     }),
             )
             // Bottom hairline divider
@@ -4315,6 +4576,12 @@ impl MoondropAppView {
                     .w_full()
                     .p(px(8.0))
                     .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(motion::NAV_ITEM_GAP_PX))
+                    .when(has_web_hub, |footer| {
+                        footer.child(render_sidebar_web_hub_row(s.open_web_hub, cx))
+                    })
                     .child(render_sidebar_nav_item(
                         NavTab::Settings,
                         settings_active,
@@ -4908,31 +5175,65 @@ fn render_sidebar_nav_item(
     }
 }
 
-fn render_sidebar_web_hub_button(
-    id: &'static str,
+/// A favourite being dragged in the sidebar; also draws itself under the pointer.
+#[derive(Clone)]
+struct DraggedFavorite {
+    key: String,
+    index: usize,
+    label: SharedString,
+}
+
+impl Render for DraggedFavorite {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(rgb(palette::BG_HOVER))
+            .border_1()
+            .border_color(rgba(palette::ACCENT_BORDER))
+            .shadow_md()
+            .text_size(px(12.5))
+            .text_color(rgb(palette::TEXT_PRIMARY))
+            .child(self.label.clone())
+    }
+}
+
+/// Opens the classic web version; looks like the navigation rows but leaves the app window.
+fn render_sidebar_web_hub_row(
     label: &'static str,
     cx: &mut Context<MoondropAppView>,
 ) -> impl IntoElement {
     div()
-        .id(id)
-        .px(px(12.0))
-        .py(px(6.0))
+        .id("sidebar-open-web-hub")
+        .w_full()
+        .h(px(motion::NAV_ITEM_HEIGHT_PX))
+        .px(px(10.0))
         .rounded(px(8.0))
-        .bg(rgb(palette::BG_TILE))
-        .border_1()
-        .border_color(rgb(palette::BORDER))
         .cursor_pointer()
-        .text_size(px(11.5))
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(rgb(palette::TEXT_PRIMARY))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .text_color(rgb(palette::TEXT_SECONDARY))
         .hover(|s| {
-            s.bg(rgb(palette::BG_HOVER))
-                .border_color(rgba(palette::ACCENT_BORDER))
+            s.bg(rgb(palette::BG_TILE))
+                .text_color(rgb(palette::TEXT_PRIMARY))
         })
-        .on_click(cx.listener(|this, _ev, _w, _cx| {
-            this.open_web_hub_backup();
-        }))
-        .child(label)
+        .active(|s| s.bg(rgb(palette::BG_HOVER)))
+        .on_click(cx.listener(|this, _ev, _window, _cx| this.open_web_hub_backup()))
+        .child(
+            Icon::new(IconName::ExternalLink)
+                .size(px(15.0))
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(label),
+        )
 }
 
 fn paint_brand_mark(bounds: Bounds<Pixels>, color_hex: u32, window: &mut Window) {
@@ -5317,6 +5618,69 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    #[gpui_kit::test]
+    async fn eq_dropdown_moves_smoothly_and_closes_every_way(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (handle, view) = open_test_view(cx, Language::En, 1080.0, 740.0).await;
+        cx.update(|cx| set_reduce_motion_preference(ReduceMotionPreference::Allow, cx));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.active_tab = NavTab::GameMode;
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // Top edge of the menu after `ms` more milliseconds; `None` once it is gone.
+        let step = |cx: &mut gpui_kit::TestAppContext, ms: u64| -> Option<f32> {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("popup-menu")
+                    .map(|menu| menu.bounds().top().into())
+            })
+            .unwrap()
+        };
+        let click = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.click("form-eq-select", cx))
+                .unwrap();
+        };
+
+        // Opening: rises out of the button and settles.
+        click(cx);
+        let start = step(cx, 1).expect("menu is shown at once");
+        let early = step(cx, 30).unwrap();
+        let settled = step(cx, 400).unwrap();
+        assert!(
+            start > early && early > settled,
+            "{start} {early} {settled}"
+        );
+        assert!((start - settled) <= 8.5, "travels a short way only");
+
+        // A click on the button closes it instead of reopening it, and it leaves gradually.
+        click(cx);
+        let leaving = step(cx, 25).expect("still animating out");
+        assert!(leaving > settled);
+
+        // Changing your mind midway turns around from there, without a jump.
+        click(cx);
+        let reversed = step(cx, 1).expect("menu stays");
+        assert!((reversed - leaving).abs() < 2.0, "{leaving} -> {reversed}");
+        assert_eq!(step(cx, 400), Some(settled));
+
+        click(cx);
+        assert_eq!(step(cx, 400), None, "gone after the exit");
+
+        // Escape is a keyboard action: no animation.
+        click(cx);
+        assert!(step(cx, 400).is_some());
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert_eq!(step(cx, 1), None, "escape closes at once");
+        assert_eq!(view.read_with(cx, |v, _| v.active_tab), NavTab::GameMode);
     }
 
     #[gpui_kit::test]

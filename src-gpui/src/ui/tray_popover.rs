@@ -25,8 +25,9 @@ use crate::saved_presets::{
 };
 use crate::state::{AppBackend, PRESETS};
 
+use super::eq_dropdown::EqDropdown;
 use super::game_icons::{game_icon_for_preset, game_icon_for_rule, render_game_icon};
-use super::game_mode_view::{derive_display_name, filter_running_exes, render_eq_dropdown};
+use super::game_mode_view::{derive_display_name, filter_running_exes};
 use super::presets_view::{clamp_global_gain_db, format_db, format_vid_pid, QUICK_GAIN_PRESETS_DB};
 use super::settings_view::{paint_rgba_preview, sanitize_badge_text, ACCENT_SWATCHES};
 use super::{
@@ -2046,11 +2047,11 @@ impl TrayPopoverView {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(div().flex_1().min_w_0().child(render_eq_dropdown(
+                .child(div().flex_1().min_w_0().child(EqDropdown::new(
                     "tray-eq-select",
                     lang,
                     self.new_rule_preset,
-                    self.new_rule_saved_preset_id.clone(),
+                    self.new_rule_saved_preset_id.as_deref(),
                     &self.official_presets,
                     &self.saved_presets,
                     move |choice, cx| {

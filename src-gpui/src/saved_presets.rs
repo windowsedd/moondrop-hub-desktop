@@ -52,6 +52,21 @@ impl DefaultTab {
     ];
 }
 
+/// Interface font.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppFont {
+    /// Bundled rounded font that suits the current language.
+    #[default]
+    Cute,
+    /// The Windows interface font.
+    System,
+}
+
+impl AppFont {
+    pub const ALL: [Self; 2] = [Self::Cute, Self::System];
+}
+
 /// Persisted user application preferences (backward-compatible via `#[serde(default)]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +83,11 @@ pub struct AppPreferences {
     pub game_poll_interval_secs: u64,
     #[serde(default = "default_true")]
     pub game_switch_toast_enabled: bool,
+    #[serde(default)]
+    pub font: AppFont,
+    /// Look for a new version when the main window opens. Installing always needs a click.
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
 }
 
 impl Default for AppPreferences {
@@ -79,6 +99,8 @@ impl Default for AppPreferences {
             auto_pre_gain_enabled: true,
             game_poll_interval_secs: DEFAULT_GAME_POLL_INTERVAL_SECS,
             game_switch_toast_enabled: true,
+            font: AppFont::Cute,
+            auto_update_check: true,
         }
     }
 }
@@ -289,6 +311,20 @@ impl SavedPresetsStore {
         self.favorites.iter().any(|k| k == key)
     }
 
+    /// Moves a favourite to where `target` is: after it when moving down, before it when moving
+    /// up. Returns `false` when nothing changed.
+    pub fn move_favorite(&mut self, key: &str, target: &str) -> bool {
+        let position = |wanted: &str| self.favorites.iter().position(|k| k == wanted);
+        match (position(key), position(target)) {
+            (Some(from), Some(to)) if from != to => {
+                let moved = self.favorites.remove(from);
+                self.favorites.insert(to, moved);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Toggles favourite status for `key` (inserts at front when adding; returns new `is_favorite` state).
     pub fn toggle_favorite(&mut self, key: &str) -> bool {
         let clean = key.trim();
@@ -467,6 +503,22 @@ mod tests {
             assert!(!preset.id.is_empty());
             assert!(!preset.title.is_empty());
         }
+    }
+
+    #[test]
+    fn favorites_can_be_reordered_in_both_directions() {
+        let order = |s: &SavedPresetsStore| s.favorites.join(" ");
+        let mut store = SavedPresetsStore {
+            favorites: ["a", "b", "c", "d"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        assert!(store.move_favorite("a", "c"));
+        assert_eq!(order(&store), "b c a d");
+        assert!(store.move_favorite("d", "b"));
+        assert_eq!(order(&store), "d b c a");
+        assert!(!store.move_favorite("b", "b"));
+        assert!(!store.move_favorite("b", "missing"));
+        assert_eq!(order(&store), "d b c a");
     }
 
     #[test]

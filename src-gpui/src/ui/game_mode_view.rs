@@ -1,14 +1,11 @@
-use std::rc::Rc;
-
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, rgb, rgba, Anchor, AnimationExt as _, App, Context,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    SpringAnimation, StatefulInteractiveElement as _, Styled, Window,
+    div, prelude::FluentBuilder as _, px, rgb, rgba, AnimationExt as _, Context, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, SpringAnimation,
+    StatefulInteractiveElement as _, Styled, Window,
 };
 
 use crate::game_detector::{normalize_exe_name, GameRule, KNOWN_GAME_CATALOG};
@@ -16,6 +13,7 @@ use crate::i18n::Language;
 use crate::saved_presets::{compact_preset_title, SavedPreset};
 use crate::state::{preset_short_name, PRESETS};
 
+use super::eq_dropdown::EqDropdown;
 use super::game_icons::{game_icon_for_exe, game_icon_for_rule, render_game_icon};
 use super::{
     motion, page_slot, palette, render_list_box, render_sliding_segmented_control, MoondropAppView,
@@ -326,11 +324,11 @@ pub fn render_game_mode_view(
                                 .gap(px(8.0))
                                 .child(div().flex_1().min_w_0().child({
                                     let weak = cx.weak_entity();
-                                    render_eq_dropdown(
+                                    EqDropdown::new(
                                         "form-eq-select",
                                         lang,
                                         selected_preset,
-                                        view.game_selected_saved_preset_id.clone(),
+                                        selected_saved_id,
                                         &view.official_presets,
                                         &view.saved_presets,
                                         move |choice, cx| {
@@ -770,98 +768,6 @@ fn render_running_exe_chips(
         }))
 }
 
-/// The EQ picked in [`render_eq_dropdown`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EqChoice {
-    Hardware(u8),
-    /// Id of an official or saved preset.
-    Saved(String),
-}
-
-impl EqChoice {
-    /// Splits into the `(hardware preset, saved preset id)` pair the rule forms store.
-    pub(crate) fn into_selection(self) -> (Option<u8>, Option<String>) {
-        match self {
-            Self::Hardware(index) => (Some(index), None),
-            Self::Saved(id) => (None, Some(id)),
-        }
-    }
-}
-
-/// Dropdown listing every EQ a game can be assigned: built-in modes, then official and saved.
-pub(crate) fn render_eq_dropdown(
-    id: &'static str,
-    lang: Language,
-    selected_hw: Option<u8>,
-    selected_saved: Option<String>,
-    official_presets: &[SavedPreset],
-    saved_presets: &[SavedPreset],
-    on_select: impl Fn(EqChoice, &mut App) + 'static,
-) -> impl IntoElement {
-    let titles = |presets: &[SavedPreset]| -> Vec<(String, String)> {
-        presets
-            .iter()
-            .map(|p| (p.id.clone(), compact_preset_title(&p.title)))
-            .collect()
-    };
-    let groups = [
-        (lang.presets_section_official(), titles(official_presets)),
-        (lang.presets_section_saved(), titles(saved_presets)),
-    ];
-    let label = match (&selected_saved, selected_hw) {
-        (Some(saved_id), _) => groups
-            .iter()
-            .flat_map(|(_, presets)| presets)
-            .find(|(preset_id, _)| preset_id == saved_id)
-            .map(|(_, title)| format!("★ {title}"))
-            .unwrap_or_else(|| lang.game_choose_eq().to_string()),
-        (None, Some(index)) => lang.preset_short_name(index).to_string(),
-        (None, None) => lang.game_choose_eq().to_string(),
-    };
-    let on_select = Rc::new(on_select);
-
-    Button::new(id)
-        .secondary()
-        .small()
-        .w_full()
-        .label(label)
-        .dropdown_caret(true)
-        // Opens upward: the button sits at the bottom of its form.
-        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _window, _cx| {
-            let item = |label: String, checked: bool, choice: EqChoice| {
-                let on_select = on_select.clone();
-                PopupMenuItem::new(label)
-                    .checked(checked)
-                    .on_click(move |_ev, _window, cx| on_select(choice.clone(), cx))
-            };
-            let mut menu = menu
-                .scrollable(true)
-                .max_h(px(320.0))
-                .label(lang.strings().hardware_modes);
-            for index in GAME_MODE_PRESET_ORDER {
-                menu = menu.item(item(
-                    lang.preset_short_name(index).to_string(),
-                    selected_saved.is_none() && selected_hw == Some(index),
-                    EqChoice::Hardware(index),
-                ));
-            }
-            for (group, presets) in &groups {
-                if presets.is_empty() {
-                    continue;
-                }
-                menu = menu.separator().label(*group);
-                for (preset_id, title) in presets {
-                    menu = menu.item(item(
-                        title.clone(),
-                        selected_saved.as_ref() == Some(preset_id),
-                        EqChoice::Saved(preset_id.clone()),
-                    ));
-                }
-            }
-            menu
-        })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_game_rule_row(
     idx: usize,
@@ -999,7 +905,7 @@ fn render_game_rule_row(
                 .child(
                     div()
                         // Long preset names shorten so the game name stays readable.
-                        .max_w(px(130.0))
+                        .max_w(px(108.0))
                         .truncate()
                         .px(px(8.0))
                         .py(px(3.0))

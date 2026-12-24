@@ -116,6 +116,50 @@ labels! {
         "クリップボードが空です（先に Equalizer APO テキストをコピーしてください）",
     }
 
+    // --- Quick access ---
+    quick_access_hint {
+        "Drag to reorder", "拖动可调整顺序", "拖曳可調整順序", "ドラッグで並べ替え",
+    }
+    favorite_move_up { "Move up", "上移", "上移", "上へ移動" }
+    favorite_move_down { "Move down", "下移", "下移", "下へ移動" }
+    favorite_unpin { "Unpin", "取消收藏", "取消收藏", "お気に入りから外す" }
+
+    // --- Font & updates ---
+    settings_font_title { "Font", "字体", "字型", "フォント" }
+    settings_font_desc {
+        "Rounded and playful, or the standard Windows font",
+        "圆润可爱的字体，或 Windows 标准字体",
+        "圓潤可愛的字型，或 Windows 標準字型",
+        "丸くてかわいい書体、または Windows の標準書体",
+    }
+    settings_font_cute { "Cute", "可爱", "可愛", "かわいい" }
+    settings_font_system { "Standard", "标准", "標準", "標準" }
+    open_language_settings { "Language", "语言", "語言", "言語" }
+    update_title { "Updates", "软件更新", "軟體更新", "アップデート" }
+    update_idle {
+        "See whether a newer version is available", "检查是否有新版本",
+        "檢查是否有新版本", "新しいバージョンがあるか確認します",
+    }
+    update_not_checked { "Not checked yet", "尚未检查", "尚未檢查", "まだ確認していません" }
+    update_checking { "Checking for updates…", "正在检查更新…", "正在檢查更新…", "更新を確認中…" }
+    update_starting_installer {
+        "Installing. The app will reopen by itself.", "正在安装，完成后应用会自动重新打开。",
+        "正在安裝，完成後應用程式會自動重新開啟。",
+        "インストール中です。完了後にアプリが自動で開きます。",
+    }
+    update_btn_check { "Check for updates", "检查更新", "檢查更新", "更新を確認" }
+    update_btn_install { "Update now", "立即更新", "立即更新", "今すぐ更新" }
+    update_btn_page { "Open download page", "打开下载页面", "開啟下載頁面", "ダウンロードページを開く" }
+    update_auto_title {
+        "Check automatically", "自动检查更新", "自動檢查更新", "自動で確認",
+    }
+    update_auto_desc {
+        "Looks for a new version when the app opens. Nothing is installed without asking.",
+        "打开应用时检查新版本，未经同意不会安装。",
+        "開啟應用程式時檢查新版本，未經同意不會安裝。",
+        "起動時に新しいバージョンを確認します。勝手にインストールはしません。",
+    }
+
     // --- EQ toolbar menu ---
     peq_more { "More", "更多", "更多", "その他" }
     peq_menu_read { "Read from device", "从设备读取", "從裝置讀取", "デバイスから読み込む" }
@@ -422,6 +466,29 @@ messages! {
     }
     game_live_named(game: &str) {
         "Live · {game}", "运行中 · {game}", "執行中 · {game}", "実行中 · {game}",
+    }
+
+    // --- Updates ---
+    update_up_to_date(version: &str) {
+        "You have the latest version ({version})", "已是最新版本（{version}）",
+        "已是最新版本（{version}）", "最新バージョンです（{version}）",
+    }
+    update_available(version: &str) {
+        "Version {version} is available", "新版本 {version} 可用", "有新版本 {version}",
+        "バージョン {version} が利用できます",
+    }
+    update_available_toast(version: &str) {
+        "Version {version} is available — see Settings › About",
+        "新版本 {version} 可用 — 请前往「设置 › 关于」",
+        "有新版本 {version} — 請前往「設定 › 關於」",
+        "バージョン {version} が利用できます — 「設定 › 情報」へ",
+    }
+    update_downloading(percent: u64) {
+        "Downloading… {percent}%", "正在下载… {percent}%", "正在下載… {percent}%",
+        "ダウンロード中… {percent}%",
+    }
+    update_failed(err: &dyn Display) {
+        "Update failed: {err}", "更新失败：{err}", "更新失敗：{err}", "更新に失敗: {err}",
     }
 
     // --- Settings ---

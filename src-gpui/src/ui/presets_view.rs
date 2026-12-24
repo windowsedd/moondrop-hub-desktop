@@ -97,7 +97,7 @@ pub fn format_vid_pid(vendor_id: u16, product_id: u16) -> String {
     }
 }
 
-fn hw_preset_glyph(index: u8) -> &'static str {
+pub(crate) fn hw_preset_glyph(index: u8) -> &'static str {
     match index {
         0 => "♪",
         3 => "◎",

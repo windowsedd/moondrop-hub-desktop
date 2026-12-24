@@ -162,6 +162,155 @@ pub fn combine_fr_with_peq_db(stock_fr: &[f32], peq_delta: &[f32]) -> Vec<f32> {
 }
 
 /// Interpolates a 64-point log-spaced curve at an arbitrary frequency `freq_hz`.
+/// Frequency under a pointer at window position `x`, or `None` outside the plot area.
+pub(crate) fn chart_cursor_freq_hz(bounds: Bounds<Pixels>, x: Pixels) -> Option<f64> {
+    let plot_w = bounds.size.width.as_f32() - CHART_PAD_X * 2.0;
+    if plot_w <= 1.0 {
+        return None;
+    }
+    let nx = (x.as_f32() - bounds.origin.x.as_f32() - CHART_PAD_X) / plot_w;
+    (0.0..=1.0)
+        .contains(&nx)
+        .then(|| PEQ_MIN_FREQ_HZ * (PEQ_MAX_FREQ_HZ / PEQ_MIN_FREQ_HZ).powf(nx as f64))
+}
+
+/// Exact frequency label for the hover readout, e.g. `459 Hz` or `2.35 kHz`.
+fn format_cursor_freq(hz: f64) -> String {
+    if hz < 999.5 {
+        format!("{hz:.0} Hz")
+    } else if hz < 9_995.0 {
+        format!("{:.2} kHz", hz / 1000.0)
+    } else {
+        format!("{:.1} kHz", hz / 1000.0)
+    }
+}
+
+/// One visible line's value at the hovered frequency.
+#[derive(Clone)]
+struct CursorReading {
+    label: &'static str,
+    color: u32,
+    db: f32,
+}
+
+/// Values of every visible line at `hz`, in the same order as the legend.
+fn cursor_readings(
+    payload: &ChartCurvesPayload,
+    hz: f64,
+    s: &'static crate::i18n::Strings,
+) -> Vec<CursorReading> {
+    let mut readings = Vec::new();
+    let mut push = |label, color, curve: &[f32]| {
+        if curve.len() == payload.freqs.len() {
+            readings.push(CursorReading {
+                label,
+                color,
+                db: sample_log_curve_at(curve, hz),
+            });
+        }
+    };
+    if payload.show_equalized {
+        let color = if payload.comparing_flat {
+            palette::WARNING
+        } else {
+            palette::ACCENT
+        };
+        if payload.fr_mode {
+            let equalized = combine_fr_with_peq_db(&payload.stock_fr_db, &payload.peq_delta_db);
+            push(s.peq_line_equalized, color, &equalized);
+        } else {
+            push(s.peq_line_delta, color, &payload.peq_delta_db);
+        }
+    }
+    if payload.fr_mode {
+        if payload.show_original {
+            push(
+                s.peq_line_original,
+                palette::TEXT_SECONDARY,
+                &payload.stock_fr_db,
+            );
+        }
+        if let (true, Some(target)) = (payload.show_target, &payload.target_fr_db) {
+            push(s.peq_line_target, palette::SUCCESS, target);
+        }
+        if payload.show_delta {
+            push(s.peq_line_delta, palette::WARNING, &payload.peq_delta_db);
+        }
+    }
+    readings
+}
+
+/// Tooltip listing [`CursorReading`]s beside the guide line, on whichever side has room.
+fn render_cursor_tooltip(
+    chart: Bounds<Pixels>,
+    hz: f64,
+    readings: Vec<CursorReading>,
+) -> impl IntoElement {
+    const WIDTH: f32 = 176.0;
+    const GAP: f32 = 12.0;
+    let height = 32.0 + readings.len() as f32 * 18.0;
+    let (w, h) = (chart.size.width.as_f32(), chart.size.height.as_f32());
+    let line_x = CHART_PAD_X + freq_to_normalized_x(hz) * (w - CHART_PAD_X * 2.0);
+    let left = if line_x + GAP + WIDTH <= w {
+        line_x + GAP
+    } else {
+        (line_x - GAP - WIDTH).max(0.0)
+    };
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(((h - height) * 0.5).max(0.0)))
+        .w(px(WIDTH))
+        .h(px(height))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(rgba(0x121316f2))
+        .border_1()
+        .border_color(rgb(palette::BORDER))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(18.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette::TEXT_PRIMARY))
+                .child(format_cursor_freq(hz)),
+        )
+        .children(readings.into_iter().map(|reading| {
+            div()
+                .h(px(18.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(11.0))
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(11.0))
+                        .flex_shrink_0()
+                        .rounded(px(2.0))
+                        .bg(rgb(reading.color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(palette::TEXT_SECONDARY))
+                        .child(reading.label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette::TEXT_PRIMARY))
+                        .child(format_db(reading.db)),
+                )
+        }))
+}
+
 fn sample_log_curve_at(curve: &[f32], freq_hz: f64) -> f32 {
     if curve.is_empty() {
         return 0.0;
@@ -460,6 +609,8 @@ struct ChartCurvesPayload {
     dragging_band: Option<usize>,
     settle_band: Option<usize>,
     comparing_flat: bool,
+    /// Hovered frequency and the lines' values there; drawn as a guide line with dots.
+    cursor: Option<(f64, Vec<CursorReading>)>,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -507,7 +658,7 @@ pub fn render_peq_view(
     let has_undo = view.peq_history.has_undo();
     let has_redo = view.peq_history.has_redo();
 
-    let payload = ChartCurvesPayload {
+    let mut payload = ChartCurvesPayload {
         freqs,
         fr_mode,
         show_original: view.peq_show_original_fr,
@@ -527,8 +678,16 @@ pub fn render_peq_view(
         dragging_band: view.peq_dragging_chart_band,
         settle_band: view.peq_drag_settle_band,
         comparing_flat,
+        cursor: None,
         bounds_cell: view.peq_chart_bounds.clone(),
     };
+    // A band handle shows its own readout, so the two never compete.
+    if view.peq_dragging_chart_band.is_none() && view.peq_hovered_chart_band.is_none() {
+        payload.cursor = view
+            .peq_chart_cursor_hz
+            .map(|hz| (hz, cursor_readings(&payload, hz, s)))
+            .filter(|(_, readings)| !readings.is_empty());
+    }
 
     let sync_badge = if comparing_flat {
         (
@@ -842,6 +1001,7 @@ fn render_response_curve_card(
     });
 
     // Compute anchored live readout pill inside chart bounds when dragging OR hovering a band node
+    let cursor = payload.cursor.clone();
     let active_pill_band = view.peq_dragging_chart_band.or(hovered_band);
     let pill_anim_key = if is_dragging {
         ("peq-pill-drag", drag_start_gen)
@@ -1104,7 +1264,7 @@ fn render_response_curve_card(
                             .child(render_sliding_segmented_control(
                                 "peq-target-seg",
                                 selected_target_ix,
-                                74.0,
+                                82.0,
                                 true,
                                 SegmentedTone::Cyan,
                                 target_opts,
@@ -1319,6 +1479,13 @@ fn render_response_curve_card(
                                     .into_any_element()
                                 })
                                 // Live anchored frequency/gain readout pill while dragging or hovering a handle
+                                .when_some(cursor, |chart, (hz, readings)| {
+                                    chart.child(render_cursor_tooltip(
+                                        view.peq_chart_bounds.get(),
+                                        hz,
+                                        readings,
+                                    ))
+                                })
                                 .when_some(drag_readout_pill, |chart, (x, y, hex, label)| {
                                     chart.child(
                                         div().absolute().left(px(x)).top(px(y)).child(
@@ -2104,6 +2271,31 @@ fn paint_advanced_response_chart(
         }
     }
 
+    // 8.75. Hover guide line with a dot on every visible line
+    if let Some((hz, readings)) = &payload.cursor {
+        let x = to_pt(*hz, 0.0).x;
+        window.paint_quad(fill(
+            Bounds::new(point(x - px(0.5), px(top)), size(px(1.0), px(plot_h))),
+            rgba(0xa1a1aa99),
+        ));
+        // First reading last, so the equalized dot stays on top where lines overlap.
+        for reading in readings.iter().rev() {
+            let center = to_pt(*hz, reading.db);
+            for (radius, color) in [(5.0, palette::BG_APP), (3.5, reading.color)] {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(center.x - px(radius), center.y - px(radius)),
+                            size(px(radius * 2.0), px(radius * 2.0)),
+                        ),
+                        rgb(color),
+                    )
+                    .corner_radii(px(radius)),
+                );
+            }
+        }
+    }
+
     // 9. Interactive Draggable Band Nodes (B1..B8) with smooth hover/drag halo & release settle
     for (idx, band) in payload.bands.iter().enumerate() {
         if band.filter_type == FilterType::Disabled {
@@ -2354,6 +2546,22 @@ fn render_pre_gain_and_save_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_cursor_maps_back_to_the_frequency_under_the_pointer() {
+        let bounds = Bounds::new(point(px(100.0), px(50.0)), size(px(716.0), px(160.0)));
+        for hz in [20.0, 459.0, 3_500.0, 20_000.0] {
+            let x = 100.0 + CHART_PAD_X + freq_to_normalized_x(hz) * 700.0;
+            // Stay a hair inside the plot so rounding cannot push the ends out.
+            let found = chart_cursor_freq_hz(bounds, px(x.clamp(108.01, 807.99))).unwrap();
+            assert!((found / hz - 1.0).abs() < 0.001, "{hz} -> {found}");
+        }
+        assert_eq!(chart_cursor_freq_hz(bounds, px(101.0)), None);
+        assert_eq!(chart_cursor_freq_hz(bounds, px(815.0)), None);
+        assert_eq!(chart_cursor_freq_hz(Bounds::default(), px(0.0)), None);
+        assert_eq!(format_cursor_freq(459.2), "459 Hz");
+        assert_eq!(format_cursor_freq(2_350.0), "2.35 kHz");
+    }
 
     #[test]
     fn log_spaced_frequencies_spans_20_to_20000_monotonically() {

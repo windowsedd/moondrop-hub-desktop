@@ -4964,7 +4964,7 @@ dependencies = [
 
 [[package]]
 name = "moondrop-hub"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "gpui-kit",
  "gpui-webview",
@@ -4973,6 +4973,7 @@ dependencies = [
  "include_dir",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tray-icon",
  "ureq",
