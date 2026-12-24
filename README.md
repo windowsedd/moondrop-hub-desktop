@@ -88,6 +88,24 @@ cargo clippy --manifest-path src-gpui/Cargo.toml --all-targets -- -D warnings
 cargo build --manifest-path src-gpui/Cargo.toml --release
 ```
 
+### Windows installer
+
+```bash
+winget install JRSoftware.InnoSetup   # once
+npm run installer
+```
+
+This builds a self-contained release exe and packs it into `src-gpui/target/installer/MOONDROP-Hub-Desktop-<version>-Setup.exe`. It installs per user without administrator rights, and uninstalling keeps your presets and settings.
+
+### Releasing an update
+
+Installed copies look for updates in this repository's GitHub Releases. To publish one:
+
+1. Raise `version` in `src-gpui/Cargo.toml` and run `npm run installer`.
+2. Create a release tagged `v<version>` and attach `MOONDROP-Hub-Desktop-<version>-Setup.exe` without renaming it.
+
+The app checks the download against the SHA-256 that GitHub publishes for the file. Pre-releases are ignored.
+
 Equivalent npm wrapper scripts are also available via `package.json`: `npm run dev`, `npm test`, `npm run lint`, and `npm run build`.
 
 ---

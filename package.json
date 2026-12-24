@@ -1,6 +1,6 @@
 {
   "name": "moondrop-hub-desktop",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "MOONDROP Hub Desktop (Rust + GPUI) with native OS USB-HID support for Moondrop Rays and audio devices",
@@ -8,6 +8,7 @@
     "dev": "cargo run --manifest-path src-gpui/Cargo.toml",
     "test": "cargo test --manifest-path src-gpui/Cargo.toml",
     "lint": "cargo clippy --manifest-path src-gpui/Cargo.toml --all-targets -- -D warnings",
-    "build": "cargo build --manifest-path src-gpui/Cargo.toml --release"
+    "build": "cargo build --manifest-path src-gpui/Cargo.toml --release",
+    "installer": "powershell -NoProfile -ExecutionPolicy Bypass -File installer/build-installer.ps1"
   }
 }
