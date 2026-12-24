@@ -1,6 +1,6 @@
 [package]
 name = "moondrop-hub"
-version = "2.1.0"
+version = "2.1.1"
 description = "MOONDROP Hub Desktop (Rust + GPUI) with native USB-HID support for Moondrop Rays and audio devices"
 authors = ["MOONDROP Hub Desktop"]
 edition = "2021"

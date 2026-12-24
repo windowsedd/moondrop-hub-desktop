@@ -104,11 +104,6 @@ labels! {
         "No target curve available for AutoEQ", "没有可用于 AutoEQ 的目标曲线",
         "沒有可用於 AutoEQ 的目標曲線", "AutoEQ に使えるターゲットカーブがありません",
     }
-    msg_apo_copied {
-        "Copied Equalizer APO PEQ text to clipboard", "已将 Equalizer APO PEQ 文本复制到剪贴板",
-        "已將 Equalizer APO PEQ 文字複製到剪貼簿",
-        "Equalizer APO 形式の PEQ をクリップボードにコピーしました",
-    }
     msg_clipboard_empty {
         "Clipboard is empty (copy Equalizer APO text first)",
         "剪贴板为空（请先复制 Equalizer APO 文本）",
@@ -122,7 +117,6 @@ labels! {
     }
     favorite_move_up { "Move up", "上移", "上移", "上へ移動" }
     favorite_move_down { "Move down", "下移", "下移", "下へ移動" }
-    favorite_unpin { "Unpin", "取消收藏", "取消收藏", "お気に入りから外す" }
 
     // --- Font & updates ---
     settings_font_title { "Font", "字体", "字型", "フォント" }
@@ -318,6 +312,10 @@ messages! {
         "已导入 Equalizer APO PEQ（前级增益 {db:.1} dB）",
         "已匯入 Equalizer APO PEQ（前級增益 {db:.1} dB）",
         "Equalizer APO の PEQ を読み込みました（プリゲイン {db:.1} dB）",
+    }
+    msg_apo_export_failed(err: &dyn Display) {
+        "APO export failed: {err}", "导出 APO 失败：{err}", "匯出 APO 失敗：{err}",
+        "APO の書き出しに失敗: {err}",
     }
     msg_apo_import_failed(err: &dyn Display) {
         "APO import failed: {err}", "导入 APO 失败：{err}", "匯入 APO 失敗：{err}",
